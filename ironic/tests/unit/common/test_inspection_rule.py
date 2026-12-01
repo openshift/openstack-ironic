@@ -10,9 +10,11 @@
 #    License for the specific language governing permissions and limitations
 #    under the License.
 
+from http import client as http_client
 from unittest import mock
 import yaml
 
+import ddt
 from oslo_utils import uuidutils
 
 from ironic.common import exception
@@ -341,9 +343,36 @@ class TestCheckRule(TestInspectionRules):
             mask_enabled=False)
 
 
+@ddt.ddt
 class TestOperators(TestInspectionRules):
     def setUp(self):
         super(TestOperators, self).setUp()
+
+    # one @ddt.data element comprises:
+    # - data: plugin data before the unset
+    # - path: path to unset
+    # - exp_ret: expected bool return value
+    # - exp_data: plugin data after the unset
+    @ddt.data(
+        # Dict holding exactly one key: nothing to prune from a parent.
+        ({'foo': 'bar'}, 'foo', True, {}),
+        # Dict holding several keys still removes only the target.
+        ({'foo': 'bar', 'baz': 1}, 'foo', True, {'baz': 1}),
+        # A nested path still prunes the emptied parent.
+        ({'a': {'b': 1}}, 'a.b', True, {}),
+        # A missing key still reports failure.
+        ({'foo': 'bar'}, 'nope', False, {'foo': 'bar'}),
+        # Siblings are preserved rather than pruned.
+        ({'a': {'b': 1, 'z': 2}}, 'a.b', True, {'a': {'z': 2}}),
+        # Pruning an emptied parent stops after one level. This pins
+        # current behaviour rather than endorsing it.
+        ({'a': {'b': {'c': 1}}}, 'a.b.c', True, {'a': {}}),
+    )
+    @ddt.unpack
+    def test_unset_plugin_data(self, data, path, exp_ret, exp_data):
+        unset = actions.UnsetPluginDataAction
+        self.assertEqual(exp_ret, unset._unset_nested_dict(data, path))
+        self.assertEqual(exp_data, data)
 
     def test_plugin_data_paths_accept_slash_notation(self):
         """Plugin-data paths support slash notation, as attributes do."""
@@ -362,6 +391,64 @@ class TestOperators(TestInspectionRules):
         self.assertTrue(
             actions.UnsetPluginDataAction._unset_nested_dict(data, 'foo/bar'))
         self.assertEqual({'foo': {'keep': 1}}, data)
+
+    def test_normalize_list_args_does_not_mutate_caller(self):
+        """Normalizing must not grow the rule's stored args list."""
+        plugin = actions.SetPluginDataAction()
+        required, optional = plugin.get_validation_signature()
+        args = ['some.path', 'somevalue']
+
+        for _unused in range(3):
+            normalized = plugin._normalize_list_args(
+                required_args=required, optional_args=optional, op_args=args)
+            self.assertEqual({'path': 'some.path', 'value': 'somevalue',
+                              'plugin_data': {}}, normalized)
+            self.assertEqual(['some.path', 'somevalue'], args)
+
+    def test_normalize_dict_args_does_not_mutate_caller(self):
+        """Normalizing must not write context fields into the rule's args."""
+        plugin = actions.SetPluginDataAction()
+        required, optional = plugin.get_validation_signature()
+        args = {'path': 'some.path', 'value': 'somevalue'}
+
+        normalized = plugin._normalize_list_args(
+            required_args=required, optional_args=optional, op_args=args)
+        self.assertEqual({'path': 'some.path', 'value': 'somevalue',
+                          'plugin_data': {}}, normalized)
+        self.assertEqual({'path': 'some.path', 'value': 'somevalue'}, args)
+
+        # _process_args fills this field with the node's plugin data; that
+        # must not reach the rule's stored args.
+        normalized['plugin_data'] = {'bmc_password': 'secret'}
+        self.assertNotIn('plugin_data', args)
+
+    def test_normalize_list_args_missing_args_message(self):
+        """Too few positional args must give a readable message."""
+        plugin = actions.SetAttributeAction()
+        required, optional = plugin.get_validation_signature()
+
+        exc = self.assertRaises(
+            exception.InspectionRuleValidationFailure,
+            plugin._normalize_list_args,
+            required_args=required, optional_args=optional,
+            op_args=['/driver_info/x'])
+        # The message must be interpolated, not a stringified tuple.
+        self.assertEqual('Not enough arguments provided. Missing: value',
+                         str(exc))
+
+    def test_validate_rule_reports_bad_args_as_invalid(self):
+        """Bad operator args must surface as Invalid (HTTP 400), not 500."""
+        rule = {
+            'uuid': '11111111-2222-3333-4444-555555555555',
+            'phase': 'main',
+            'priority': 0,
+            'conditions': [{'op': 'eq', 'args': {'bogus': 1}}],
+            'actions': [{'op': 'set-attribute',
+                         'args': {'path': 'driver_info/x', 'value': 'y'}}],
+        }
+        exc = self.assertRaises(exception.Invalid,
+                                validation.validate_rule, rule)
+        self.assertEqual(http_client.BAD_REQUEST, exc.code)
 
     def test_operator_exceptions(self):
         """Test that operators raise proper exceptions for invalid inputs."""
@@ -393,6 +480,58 @@ class TestOperators(TestInspectionRules):
                 exception.RuleConditionCheckFailure,
                 eq_op, task, values="not-a-list"
             )
+
+    def test_matches_operator_anchors_whole_value(self):
+        """matches must compare the whole value, including alternations."""
+        matches_op = inspection_rules.operators.MatchesOperator()
+        with task_manager.acquire(self.context, self.node.uuid) as task:
+            # Each branch of an alternation is anchored at both ends.
+            self.assertTrue(matches_op(task, value='foo', regex='foo|bar'))
+            self.assertTrue(matches_op(task, value='bar', regex='foo|bar'))
+            self.assertFalse(matches_op(task, value='foobaz',
+                                        regex='foo|bar'))
+            self.assertFalse(matches_op(task, value='bazbar',
+                                        regex='foo|bar'))
+            # A pattern the caller already anchored keeps working.
+            self.assertTrue(matches_op(task, value='foo', regex='foo$'))
+            # A trailing escaped dollar is a literal, not an anchor.
+            self.assertTrue(matches_op(task, value='price$',
+                                       regex=r'price\$'))
+            self.assertFalse(matches_op(task, value='priceX',
+                                        regex=r'price\$'))
+
+    def test_matches_operator_empty_regex(self):
+        """An empty pattern is valid and must not raise."""
+        matches_op = inspection_rules.operators.MatchesOperator()
+        with task_manager.acquire(self.context, self.node.uuid) as task:
+            self.assertTrue(matches_op(task, value='', regex=''))
+            self.assertFalse(matches_op(task, value='x', regex=''))
+
+    def test_multiple_first_uses_first_iteration_only(self):
+        """'first' is the first iteration's result, not 'any' iteration's."""
+        # The first item does not match, a later one does. 'first' must
+        # report the first iteration's result, otherwise it is just 'any'.
+        condition = {
+            'op': 'contains',
+            'args': {'value': '{item}', 'regex': '4'},
+            'loop': ['value5', 'test4'],
+            'multiple': 'first',
+        }
+        op = inspection_rules.operators.ContainsOperator()
+        with task_manager.acquire(self.context, self.node.uuid) as task:
+            self.assertFalse(op.check_with_loop(
+                task, condition, self.inventory, self.plugin_data))
+
+            # Ordering reversed, the first iteration matches.
+            condition['loop'] = ['test4', 'value5']
+            self.assertTrue(op.check_with_loop(
+                task, condition, self.inventory, self.plugin_data))
+
+            # 'any' still reports a match regardless of position.
+            condition['loop'] = ['value5', 'test4']
+            condition['multiple'] = 'any'
+            self.assertTrue(op.check_with_loop(
+                task, condition, self.inventory, self.plugin_data))
 
     def test_oneofoperator_edge_cases(self):
         """Test OneOfOperator with edge cases."""
