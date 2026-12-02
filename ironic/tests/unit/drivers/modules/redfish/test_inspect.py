@@ -284,18 +284,39 @@ class RedfishInspectTestCase(db_base.DbTestCase):
 
         expected_pcie_devices = [
             {'class': 'NetworkController',
-             'product_id': '0x16d7',
-             'vendor_id': '0x14e4',
-             'subsystem_id': '0x1402',
-             'subsystem_vendor_id': '0x14e4',
-             'revision': '0x01'},
+             'product_id': '16d7',
+             'vendor_id': '14e4',
+             'subsystem_id': '1402',
+             'subsystem_vendor_id': '14e4',
+             'revision': '01'},
             {'class': 'MassStorageController',
-             'product_id': '0x1234',
-             'vendor_id': '0x1000',
-             'revision': '0x02'}
+             'product_id': '1234',
+             'vendor_id': '1000',
+             'revision': '02'}
         ]
         self.assertEqual(expected_pcie_devices,
                          inventory['inventory']['pci_devices'])
+
+    @mock.patch.object(redfish_utils, 'get_system', autospec=True)
+    def test_inspect_hardware_keeps_properties_set_by_later_hooks(
+            self, mock_get_system):
+        self.init_system_mock(mock_get_system.return_value)
+
+        with task_manager.acquire(self.context, self.node.uuid,
+                                  shared=True) as task:
+            # The architecture hook saves the node, so the cpus hook that
+            # runs after it works on the reloaded properties. The hooks
+            # manager is cached per interface, so bypass the cache.
+            with mock.patch.dict(inspect_utils._HOOKS_MGR, clear=True):
+                task.driver.inspect.hooks = (
+                    inspect_utils.validate_inspection_hooks(
+                        'redfish', ['architecture', 'cpus']))
+            task.driver.inspect.inspect_hardware(task)
+
+        self.node.refresh()
+        self.assertEqual(8, self.node.properties['cpus'])
+        self.assertEqual('x86_64', self.node.properties['cpu_arch'])
+        self.assertEqual(2048, self.node.properties['memory_mb'])
 
     @mock.patch.object(redfish_utils, 'get_system', autospec=True)
     def test_inspect_hardware_fail_missing_cpu_arch(self, mock_get_system):
@@ -947,7 +968,7 @@ class RedfishInspectTestCase(db_base.DbTestCase):
         # Create a PCIe function with partial data, some fields None
         mock_pcie_function = mock.Mock()
         mock_pcie_function.device_class = sushy.DeviceClass.NETWORK_CONTROLLER
-        mock_pcie_function.device_id = '0x16d7'
+        mock_pcie_function.device_id = '0x16D7'
         mock_pcie_function.vendor_id = None
         mock_pcie_function.subsystem_id = '0x1402'
         mock_pcie_function.subsystem_vendor_id = None
@@ -971,9 +992,9 @@ class RedfishInspectTestCase(db_base.DbTestCase):
                                                       self.context)
         expected_pcie_devices = [
             {'class': 'NetworkController',
-             'product_id': '0x16d7',
-             'subsystem_id': '0x1402',
-             'revision': '0x01'}
+             'product_id': '16d7',
+             'subsystem_id': '1402',
+             'revision': '01'}
         ]
         self.assertEqual(expected_pcie_devices,
                          inventory['inventory']['pci_devices'])
