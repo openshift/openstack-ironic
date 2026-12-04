@@ -16,12 +16,13 @@
 from http import client as http_client
 import json
 import socket
-import typing
+from typing import Any
 import urllib
 
 from oslo_log import log as logging
 from oslo_utils import netutils
 import stevedore
+from stevedore import extension
 
 from ironic.common import exception
 from ironic.common.i18n import _
@@ -29,12 +30,15 @@ from ironic.common import states
 from ironic.common import swift
 from ironic.common import utils
 from ironic.conf import CONF
+from ironic.drivers.modules.inspector.hooks import base as hooks_base
 from ironic.drivers.modules import ipmitool
 from ironic import objects
 from ironic.objects import node_inventory
 
 LOG = logging.getLogger(__name__)
-_HOOKS_MGR = {}
+_HOOKS_MGR: dict[
+    str, stevedore.NamedExtensionManager[hooks_base.InspectionHook]
+] = {}
 _OBJECT_NAME_PREFIX = 'inspector_data'
 AUTO_DISCOVERED_FLAG = 'auto_discovered'
 CALLBACK_API_ENDPOINT = '/continue_inspection'
@@ -484,9 +488,9 @@ def missing_entrypoints_callback(names):
     raise RuntimeError(error % ', '.join(names))
 
 
-def _inspection_hooks_manager(intf: str,
-                              enabled_hooks: typing.List[str],
-                              *args):
+def _inspection_hooks_manager(
+    intf: str, enabled_hooks: list[str], *args: Any
+) -> stevedore.NamedExtensionManager[hooks_base.InspectionHook]:
     """Create a Stevedore extension manager for inspection hooks.
 
     :param intf: Inspection interface
@@ -506,7 +510,9 @@ def _inspection_hooks_manager(intf: str,
     return _HOOKS_MGR[intf]
 
 
-def validate_inspection_hooks(intf: str, enabled_hooks: typing.List[str]):
+def validate_inspection_hooks(
+    intf: str, enabled_hooks: list[str]
+) -> list[extension.Extension[hooks_base.InspectionHook]]:
     """Validate the enabled inspection hooks.
 
     :param intf: Inspection interface

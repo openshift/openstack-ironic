@@ -15,8 +15,10 @@
 This client is compatible with any JSON RPC 2.0 implementation, including ours.
 """
 
+from collections.abc import Iterable
 import logging
 
+from keystoneauth1 import adapter as ksa_adapter
 from oslo_config import cfg
 from oslo_utils import importutils
 from oslo_utils import netutils
@@ -27,15 +29,16 @@ from ironic.common import exception
 from ironic.common.i18n import _
 from ironic.common import keystone
 from ironic.conf import json_rpc
+from ironic.objects import base as objects_base
 
 
 CONF = cfg.CONF
 LOG = logging.getLogger(__name__)
 # Session cache per configuration group
-_SESSIONS = {}
+_SESSIONS: dict[str, ksa_adapter.Adapter] = {}
 
 
-def _get_session(group: str = 'json_rpc'):
+def _get_session(group: str = 'json_rpc') -> ksa_adapter.Adapter:
     """Get or create a session/adapter for a configuration group.
 
     :param group: Configuration group name. Defaults to 'json_rpc'.
@@ -70,8 +73,12 @@ class Client(object):
         "ironic.common.exception.",
     ]
 
-    def __init__(self, serializer, version_cap=None,
-                 conf_group: str = 'json_rpc'):
+    def __init__(
+        self,
+        serializer: objects_base.IronicObjectSerializer,
+        version_cap: str | None = None,
+        conf_group: str = 'json_rpc',
+    ) -> None:
         self.serializer = serializer
         self.version_cap = version_cap
         self.conf_group = conf_group
@@ -99,9 +106,16 @@ class Client(object):
 class _CallContext(object):
     """Wrapper object for compatibility with oslo.messaging API."""
 
-    def __init__(self, host, serializer, version=None, version_cap=None,
-                 allowed_exception_namespaces=(), port=None,
-                 conf_group: str = 'json_rpc'):
+    def __init__(
+        self,
+        host: str,
+        serializer: objects_base.IronicObjectSerializer,
+        version: str | None = None,
+        version_cap: str | None = None,
+        allowed_exception_namespaces: Iterable[str] = (),
+        port: int | None = None,
+        conf_group: str = 'json_rpc',
+    ) -> None:
         self.conf_group = conf_group
         if not port:
             group_conf = getattr(CONF, self.conf_group)
