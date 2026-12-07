@@ -40,6 +40,13 @@ METRICS = metrics_utils.get_metrics_logger(__name__)
 # Temporary field names stored in node.driver_internal_info
 BMC_FW_VERSION_BEFORE_UPDATE = 'bmc_fw_version_before_update'
 FIRMWARE_REBOOT_REQUESTED = 'firmware_reboot_requested'
+# The Dell Lifecycle Controller jobs that must finish before the firmware
+# applied by a reboot counts as applied: that of the update the node is
+# rebooted for, and those of earlier updates whose reboot was deferred
+# until then. Kept at node level, as an update whose reboot is deferred
+# has left the update list by the time that reboot happens. Removed once
+# they have finished.
+FIRMWARE_LC_JIDS = 'firmware_lc_jids'
 
 # Temporary field names stored in fw_upd/current_update settings dict
 NIC_NEEDS_POST_COMPLETION_REBOOT = 'nic_needs_post_completion_reboot'
@@ -47,6 +54,28 @@ NIC_STARTING_TIMESTAMP = 'nic_starting_timestamp'
 NIC_REBOOT_TRIGGERED = 'nic_reboot_triggered'
 BIOS_REBOOT_TRIGGERED = 'bios_reboot_triggered'
 BMC_UPDATE_COMPLETED = 'bmc_update_completed'
+# What is known about the reboot applying an update; see _reboot_to_apply.
+VERIFY = 'verify'
+# Its fields:
+# When the reboot was requested, then when it was carried out.
+VERIFY_REBOOT_TIME = 'reboot_time'
+# The boot markers read before the reboot.
+VERIFY_BEFORE = 'before'
+# Whether the host has been seen to reset since the reboot.
+VERIFY_NEW_BOOT = 'new_boot'
+# Whether the boot check, one part of the verification, has passed.
+# BootProgress can change again afterwards, e.g. while Lifecycle Controller
+# jobs finish, so the result is kept rather than checked again.
+VERIFY_BOOT_PASSED = 'boot_passed'
+
+# Redfish task states of a task that has not finished.
+_TASK_IN_PROGRESS = (sushy.TASK_STATE_NEW, sushy.TASK_STATE_RUNNING,
+                     sushy.TASK_STATE_STARTING, sushy.TASK_STATE_PENDING)
+
+
+def _name(value):
+    """The Redfish name of a sushy enum value, for messages."""
+    return getattr(value, 'value', value)
 
 
 class RedfishFirmware(base.FirmwareInterface):
@@ -280,6 +309,11 @@ class RedfishFirmware(base.FirmwareInterface):
         LOG.debug('Updating Firmware on node %(node_uuid)s with settings '
                   '%(settings)s',
                   {'node_uuid': node.uuid, 'settings': settings})
+        # Clean any stale temp fields from previous steps. They are kept
+        # between the components of this step: a reboot requested by one
+        # component may be carried out after later components, and must
+        # not be forgotten when the next component is submitted.
+        self._clean_temp_fields(node)
         self._execute_firmware_update(node, update_service, settings)
 
         # Store updated settings and start time for overall timeout tracking
@@ -304,6 +338,7 @@ class RedfishFirmware(base.FirmwareInterface):
         node.del_driver_internal_info(BMC_FW_VERSION_BEFORE_UPDATE)
         # General firmware temp fields
         node.del_driver_internal_info(FIRMWARE_REBOOT_REQUESTED)
+        node.del_driver_internal_info(FIRMWARE_LC_JIDS)
 
     def _setup_bmc_update_monitoring(self, node, fw_upd):
         """Set up monitoring for BMC firmware update.
@@ -315,9 +350,6 @@ class RedfishFirmware(base.FirmwareInterface):
         :param node: the Ironic node object
         :param fw_upd: firmware update settings dict
         """
-        # Clean any stale temp fields from previous updates
-        self._clean_temp_fields(node)
-
         # Record current BMC version before update
         try:
             system = redfish_utils.get_system(node)
@@ -366,9 +398,6 @@ class RedfishFirmware(base.FirmwareInterface):
 
         :param node: the Ironic node object
         """
-        # Clean any stale temp fields from previous updates
-        self._clean_temp_fields(node)
-
         LOG.info('NIC firmware update for node %(node)s. Will monitor '
                  'task state to determine if reboot is needed.',
                  {'node': node.uuid})
@@ -390,9 +419,6 @@ class RedfishFirmware(base.FirmwareInterface):
 
         :param node: the Ironic node object
         """
-        # Clean any stale temp fields from previous updates
-        self._clean_temp_fields(node)
-
         LOG.info('BIOS firmware update for node %(node)s. Will reboot '
                  'when update task starts.',
                  {'node': node.uuid})
@@ -413,9 +439,6 @@ class RedfishFirmware(base.FirmwareInterface):
         :param node: the Ironic node object
         :param fw_upd: firmware update settings dict
         """
-        # Clean any stale temp fields from previous updates
-        self._clean_temp_fields(node)
-
         component = fw_upd.get('component', '')
         LOG.warning(
             'Unknown component type %(component)s for node %(node)s. '
@@ -493,26 +516,15 @@ class RedfishFirmware(base.FirmwareInterface):
 
             # Check if more components are pending updates after BMC update
             if len(settings) > 1:
-                # Upgrade the lock to ensure we are using the latest info from
-                # the node.
-                task.upgrade_lock()
                 # More components to update - trigger reboot before continuing
-                #  Some hardware can only execute NIC firmware updates after
+                # Some hardware can only execute NIC firmware updates after
                 # the host reboots following the BMC firmware update.
-
                 LOG.info('BMC firmware update complete for node %(node)s. '
                          'More components pending - triggering reboot before '
                          'continuing to next component.',
                          {'node': node.uuid})
-                # Set flag to indicate reboot completed, ready to continue
-                # This ensures we reboot and continue with the next component
-                # update, this is required because we saw cases where NIC
-                # updates were not being executed after the BMC update.
-                current_update[BMC_UPDATE_COMPLETED] = True
-                node.set_driver_internal_info('redfish_fw_updates', settings)
-                node.save()
-
-                manager_utils.node_power_action(task, states.REBOOT)
+                if self._validate_bmc_stability(task):
+                    self._reboot_to_apply(task, settings)
                 return
             else:
                 # Last component - no reboot needed
@@ -619,8 +631,7 @@ class RedfishFirmware(base.FirmwareInterface):
                 {'node': node.uuid})
 
             # Mark that reboot is needed
-            node.set_driver_internal_info(
-                FIRMWARE_REBOOT_REQUESTED, True)
+            self._request_reboot(node, current_update)
 
             # Clean up flags
             current_update.pop(NIC_NEEDS_POST_COMPLETION_REBOOT, None)
@@ -635,26 +646,51 @@ class RedfishFirmware(base.FirmwareInterface):
                 'completed very quickly). Requesting reboot to ensure '
                 'firmware is applied.', {'node': node.uuid})
             # Mark that reboot is needed
-            node.set_driver_internal_info(
-                FIRMWARE_REBOOT_REQUESTED, True)
+            self._request_reboot(node, current_update)
 
         self._continue_updates(task, update_service, settings)
 
-    def _execute_firmware_update(self, node, update_service, settings):
-        """Executes the next firmware update to the node
+    def _request_reboot(self, node, fw_upd):
+        """Request a reboot to apply a staged firmware update.
 
-        Executes the first firmware update in the settings list to the node.
+        The reboot may only happen after later components have been
+        updated, so the Dell Lifecycle Controller job of the update is
+        recorded now for that reboot to wait for.
+
+        :param node: the Ironic node object
+        :param fw_upd: the firmware update that needs the reboot
+        """
+        node.set_driver_internal_info(FIRMWARE_REBOOT_REQUESTED, True)
+        self._record_lc_job(node, fw_upd)
+
+    def _record_lc_job(self, node, fw_upd):
+        """Record the Dell Lifecycle Controller job of a firmware update.
+
+        The reboot that applies the update waits for the job to finish.
+
+        :param node: the Ironic node object
+        :param fw_upd: the firmware update
+        """
+        jid = drac_fw.jid_from_task_monitor(fw_upd.get('task_monitor'))
+        if jid:
+            jids = node.driver_internal_info.get(FIRMWARE_LC_JIDS, [])
+            if jid not in jids:
+                node.set_driver_internal_info(FIRMWARE_LC_JIDS, jids + [jid])
+
+    def _submit_simple_update(self, node, update_service, fw_upd):
+        """Submit a SimpleUpdate request and track cleanup.
+
+        Handles systems-collection targeting, firmware file staging,
+        the SimpleUpdate call, and cleanup tracking.
 
         :param node: the node that will have a firmware update executed.
         :param update_service: the sushy firmware update service.
-        :param settings: remaining settings for firmware update that needs
-            to be executed.
+        :param fw_upd: single firmware update settings dict (mutated
+            in-place: task_monitor and power_timeout are added).
+        :returns: task_monitor_uri string
         """
-        fw_upd = settings[0]
-        # Store power timeout to use on reboot operations
         fw_upd['power_timeout'] = CONF.redfish.firmware_update_reboot_delay
-        # NOTE(janders) try to get the collection of Systems on the BMC
-        # to determine if there may be more than one System
+
         try:
             systems_collection = redfish_utils.get_system_collection(node)
         except exception.RedfishError as e:
@@ -691,12 +727,7 @@ class RedfishFirmware(base.FirmwareInterface):
                       {'node': node.uuid, 'error': e.message})
             raise exception.RedfishError(error=e)
 
-        # Store task monitor URI for periodic task polling
-        # NOTE(janders): Component-specific wait/reboot behavior is now
-        # handled by the update() method and periodic polling, not here
-
         fw_upd['task_monitor'] = task_monitor.task_monitor_uri
-        node.set_driver_internal_info('redfish_fw_updates', settings)
 
         if cleanup:
             fw_clean = node.driver_internal_info.get('firmware_cleanup')
@@ -705,6 +736,22 @@ class RedfishFirmware(base.FirmwareInterface):
             elif cleanup not in fw_clean:
                 fw_clean.append(cleanup)
             node.set_driver_internal_info('firmware_cleanup', fw_clean)
+
+        return task_monitor.task_monitor_uri
+
+    def _execute_firmware_update(self, node, update_service, settings):
+        """Executes the next firmware update to the node
+
+        Executes the first firmware update in the settings list to the node.
+
+        :param node: the node that will have a firmware update executed.
+        :param update_service: the sushy firmware update service.
+        :param settings: remaining settings for firmware update that needs
+            to be executed.
+        """
+        fw_upd = settings[0]
+        self._submit_simple_update(node, update_service, fw_upd)
+        node.set_driver_internal_info('redfish_fw_updates', settings)
 
         component = fw_upd.get('component', '')
         component_type = redfish_utils.get_component_type(component)
@@ -720,6 +767,10 @@ class RedfishFirmware(base.FirmwareInterface):
 
     def _validate_resources_stability(self, node):
         """Validate that BMC resources are consistently available.
+
+        This covers a BMC firmware update, after which the BMC's own web
+        service can answer and then drop out again while the new image
+        comes up.
 
         Requires consecutive successful responses from System, Manager,
         and NetworkAdapters resources before considering them stable.
@@ -743,8 +794,9 @@ class RedfishFirmware(base.FirmwareInterface):
             if timeout == 0:
                 reasons.append('validation_timeout=0')
 
-            LOG.info('BMC resource validation disabled (%s) for node %(node)s',
-                     ', '.join(reasons), {'node': node.uuid})
+            LOG.info('BMC resource validation disabled (%(reasons)s) for '
+                     'node %(node)s',
+                     {'reasons': ', '.join(reasons), 'node': node.uuid})
             return
 
         LOG.debug('Starting resource stability validation for node %(node)s '
@@ -820,12 +872,55 @@ class RedfishFirmware(base.FirmwareInterface):
         LOG.error(error_msg)
         raise exception.RedfishError(error=error_msg)
 
+    def _report_step_error(self, task, error_msg, traceback=True):
+        """Route a step error to the correct error handler.
+
+        :param task: a TaskManager instance
+        :param error_msg: the error message string
+        :param traceback: whether to include traceback (default True)
+        """
+        if task.node.clean_step:
+            manager_utils.cleaning_error_handler(
+                task, error_msg, traceback=traceback)
+        elif task.node.service_step:
+            manager_utils.servicing_error_handler(
+                task, error_msg, traceback=traceback)
+        elif task.node.deploy_step:
+            manager_utils.deploying_error_handler(
+                task, error_msg, traceback=traceback)
+        else:
+            LOG.error('No step type set on node %(node)s when attempting '
+                      'to report firmware update error: %(error)s',
+                      {'node': task.node.uuid, 'error': error_msg})
+            node = task.node
+            node.maintenance = True
+            node.maintenance_reason = error_msg
+            manager_utils.node_history_record(
+                node, event=error_msg, error=True)
+            node.save()
+
+    def _resume_step(self, task):
+        """Notify the conductor to resume the current step.
+
+        :param task: a TaskManager instance
+        """
+        if task.node.clean_step:
+            manager_utils.notify_conductor_resume_clean(task)
+        elif task.node.service_step:
+            manager_utils.notify_conductor_resume_service(task)
+        elif task.node.deploy_step:
+            manager_utils.notify_conductor_resume_deploy(task)
+
     def _continue_updates(self, task, update_service, settings):
         """Continues processing the firmware updates
 
-        Continues to process the firmware updates on the node.
-        First monitors the current task completion, then validates resource
-        stability before proceeding to next update or completion.
+        Called once the current firmware update has finished. Waits for
+        its configured ``wait`` and reboots the node if the update still
+        needs a reboot to take effect. A BMC firmware update can leave the
+        BMC's web service flapping, so after one the resources are
+        validated as stable before the node is rebooted, the next update is
+        submitted or the step resumes; updates to other components leave
+        the BMC running and need no such wait.
 
         Note that the caller must have an exclusive lock on the node.
 
@@ -854,48 +949,47 @@ class RedfishFirmware(base.FirmwareInterface):
             node.save()
             return
 
+        # A BMC firmware update can leave the BMC's web service flapping,
+        # so the BMC is validated before going on. A BMC update that needed
+        # a host reboot was validated before that reboot.
+        if (redfish_utils.get_component_type(fw_upd['component'])
+                == redfish_utils.BMC and VERIFY not in fw_upd
+                and not self._validate_bmc_stability(task)):
+            return
+
+        # The node has already been rebooted to apply this update, and the
+        # update has been verified since.
+        rebooted = VERIFY in fw_upd
+
         if len(settings) == 1:
             # Last firmware update - check if reboot is needed
             reboot_requested = node.driver_internal_info.get(
                 FIRMWARE_REBOOT_REQUESTED, False)
+
+            # If reboot was requested (e.g., for BMC timeout or NIC
+            # completion), trigger the reboot and verify that the firmware
+            # has been applied before notifying conductor
+            if reboot_requested and not rebooted:
+                LOG.info('Rebooting node %(node)s to apply firmware updates',
+                         {'node': node.uuid})
+                self._reboot_to_apply(task, settings)
+                return
 
             self._clear_updates(node)
 
             LOG.info('Firmware updates completed for node %(node)s',
                      {'node': node.uuid})
 
-            # If reboot was requested (e.g., for BMC timeout or NIC
-            # completion), trigger the reboot before notifying conductor
-            if reboot_requested:
-                LOG.info('Rebooting node %(node)s to apply firmware updates',
-                         {'node': node.uuid})
-                manager_utils.node_power_action(task, states.REBOOT)
+            try:
+                self.cache_firmware_components(task)
+            except Exception as e:
+                LOG.warning('Failed to refresh firmware components for node '
+                            '%(node)s after firmware update: %(error)s',
+                            {'node': node.uuid, 'error': e})
 
-            LOG.debug('Validating BMC responsiveness before resuming '
-                      'conductor operations for node %(node)s',
-                      {'node': node.uuid})
-            self._validate_resources_stability(node)
-
-            if task.node.clean_step:
-                manager_utils.notify_conductor_resume_clean(task)
-            elif task.node.service_step:
-                manager_utils.notify_conductor_resume_service(task)
-            elif task.node.deploy_step:
-                manager_utils.notify_conductor_resume_deploy(task)
+            self._resume_step(task)
 
         else:
-            # Validate BMC resources are stable before continuing next update
-            LOG.info('Validating BMC responsiveness before continuing '
-                     'to next firmware update for node %(node)s',
-                     {'node': node.uuid})
-            self._validate_resources_stability(node)
-
-            settings.pop(0)
-            self._execute_firmware_update(node,
-                                          update_service,
-                                          settings)
-            node.save()
-
             # Only reboot if the component code requested it.
             if task.node.clean_step:
                 reboot_field = async_steps.CLEANING_REBOOT
@@ -910,14 +1004,37 @@ class RedfishFirmware(base.FirmwareInterface):
             should_reboot = (node.driver_internal_info.get(reboot_field, True)
                              if reboot_field else True)
 
-            if should_reboot:
-                power_timeout = settings[0].get('power_timeout', 0)
-                manager_utils.node_power_action(task, states.REBOOT,
-                                                power_timeout)
-            else:
-                LOG.debug('Component requested no immediate reboot for node '
-                          '%(node)s. Continuing with async polling.',
-                          {'node': node.uuid})
+            # Apply this update, and verify it, before the next one starts.
+            if should_reboot and not rebooted:
+                LOG.info('Rebooting node %(node)s to apply %(component)s '
+                         'firmware before continuing to the next component.',
+                         {'node': node.uuid, 'component': fw_upd['component']})
+                self._reboot_to_apply(task, settings)
+                return
+
+            settings.pop(0)
+            self._execute_firmware_update(node,
+                                          update_service,
+                                          settings)
+            node.save()
+
+    def _validate_bmc_stability(self, task):
+        """Validate BMC resources after a BMC firmware update.
+
+        Failing validation fails the step.
+
+        :param task: a TaskManager instance
+        :returns: True if the BMC is stable, False if it is not and the
+            step has been failed.
+        """
+        LOG.info('Validating BMC responsiveness after the BMC firmware '
+                 'update of node %(node)s', {'node': task.node.uuid})
+        try:
+            self._validate_resources_stability(task.node)
+        except exception.RedfishError as e:
+            self._fail(task, str(e))
+            return False
+        return True
 
     def _clear_updates(self, node):
         """Clears firmware updates artifacts
@@ -1019,12 +1136,7 @@ class RedfishFirmware(base.FirmwareInterface):
                              'Triggering reboot now to apply staged firmware.',
                              {'node': node.uuid})
                     current_update[BIOS_REBOOT_TRIGGERED] = True
-                    node.set_driver_internal_info('redfish_fw_updates',
-                                                  settings)
-                    node.save()
-                    power_timeout = current_update.get('power_timeout', 0)
-                    manager_utils.node_power_action(task, states.REBOOT,
-                                                    power_timeout)
+                    self._reboot_to_apply(task, settings)
                     return
                 else:
                     # Reboot was already triggered when task started,
@@ -1048,12 +1160,7 @@ class RedfishFirmware(base.FirmwareInterface):
                           'errors': ",  ".join(messages)})
 
             self._clear_updates(node)
-            if task.node.clean_step:
-                manager_utils.cleaning_error_handler(task, error_msg)
-            elif task.node.deploy_step:
-                manager_utils.deploying_error_handler(task, error_msg)
-            elif task.node.service_step:
-                manager_utils.servicing_error_handler(task, error_msg)
+            self._report_step_error(task, error_msg)
 
     def _handle_nic_task_starting(self, task, task_monitor, settings,
                                   current_update):
@@ -1153,13 +1260,9 @@ class RedfishFirmware(base.FirmwareInterface):
                 current_update[NIC_REBOOT_TRIGGERED] = True
                 # Clean up timestamp
                 current_update.pop(NIC_STARTING_TIMESTAMP, None)
-                node.set_driver_internal_info('redfish_fw_updates', settings)
-                node.save()
 
                 # Trigger the reboot to start update
-                power_timeout = current_update.get('power_timeout', 0)
-                manager_utils.node_power_action(task, states.REBOOT,
-                                                power_timeout)
+                self._reboot_to_apply(task, settings)
 
                 LOG.info('Reboot initiated for node %(node)s to start '
                          'NIC firmware update', {'node': node.uuid})
@@ -1216,14 +1319,9 @@ class RedfishFirmware(base.FirmwareInterface):
 
                 # Mark reboot as triggered to avoid repeated reboots
                 current_update[BIOS_REBOOT_TRIGGERED] = True
-                node.set_driver_internal_info(
-                    'redfish_fw_updates', settings)
-                node.save()
 
                 # Trigger the reboot
-                power_timeout = current_update.get('power_timeout', 0)
-                manager_utils.node_power_action(task, states.REBOOT,
-                                                power_timeout)
+                self._reboot_to_apply(task, settings)
 
                 LOG.info('Reboot initiated for node %(node)s to apply '
                          'BIOS firmware update',
@@ -1247,6 +1345,8 @@ class RedfishFirmware(base.FirmwareInterface):
         :param current_update: the current firmware update being processed
         :returns: True if a matching scheduled job was found, False if
             no matching job exists, None if this check is not supported
+        :raises: RedfishError or sushy.exceptions.SushyError if the BMC
+            jobs cannot be read
         """
         vendor = task.node.properties.get('vendor', '')
         if vendor and 'Dell' in vendor.split():
@@ -1268,7 +1368,8 @@ class RedfishFirmware(base.FirmwareInterface):
         cases. Vendor-specific subclasses can override that method to
         query the BMC job queue. When the check is not supported
         (returns None), falls back to triggering a reboot
-        unconditionally.
+        unconditionally. When the BMC jobs cannot be read, nothing is
+        decided and the check is repeated on the next poll.
 
         :param task: a TaskManager instance
         :param node: an Ironic node object
@@ -1276,8 +1377,14 @@ class RedfishFirmware(base.FirmwareInterface):
         :param update_service: the sushy firmware update service
         :param settings: firmware update settings
         """
-        has_job = self._check_bmc_scheduled_firmware_update(
-            task, current_update)
+        try:
+            has_job = self._check_bmc_scheduled_firmware_update(
+                task, current_update)
+        except (exception.RedfishError, sushy.exceptions.SushyError) as e:
+            LOG.warning('Unable to check the BMC for a scheduled firmware '
+                        'job on node %(node)s: %(error)s. Will try again on '
+                        'the next poll.', {'node': node.uuid, 'error': e})
+            return
         task.upgrade_lock()
 
         if has_job is None:
@@ -1289,9 +1396,9 @@ class RedfishFirmware(base.FirmwareInterface):
             error_msg = (
                 _('Firmware update failed for node %(node)s, '
                   'firmware %(firmware_image)s. The BMC task '
-                  'disappeared and no scheduled job was found, '
-                  'indicating the firmware download or staging '
-                  'failed.') %
+                  'disappeared and no pending Lifecycle Controller job '
+                  'could be confirmed. The update outcome is unknown; '
+                  'inspect the BMC before retrying.') %
                 {'node': node.uuid,
                  'firmware_image': current_update['url']})
             self._clear_updates(node)
@@ -1308,11 +1415,7 @@ class RedfishFirmware(base.FirmwareInterface):
                      'reboot to apply staged firmware.',
                      {'node': node.uuid})
         current_update[BIOS_REBOOT_TRIGGERED] = True
-        node.set_driver_internal_info('redfish_fw_updates', settings)
-        node.save()
-        power_timeout = current_update.get('power_timeout', 0)
-        manager_utils.node_power_action(task, states.REBOOT,
-                                        power_timeout)
+        self._reboot_to_apply(task, settings)
 
     def _handle_wait_completion(self, task, update_service, settings,
                                 current_update):
@@ -1384,8 +1487,7 @@ class RedfishFirmware(base.FirmwareInterface):
                 component_type = redfish_utils.get_component_type(component)
                 # For default/unknown components, reboot may be needed
                 if component_type is None:
-                    node.set_driver_internal_info(
-                        FIRMWARE_REBOOT_REQUESTED, True)
+                    self._request_reboot(node, current_update)
                     node.save()
             # Continue with updates
             self._continue_updates(task, update_service, settings)
@@ -1421,8 +1523,397 @@ class RedfishFirmware(base.FirmwareInterface):
         LOG.error(msg)
         task.upgrade_lock()
         self._clear_updates(node)
-        manager_utils.servicing_error_handler(task, msg, traceback=False)
+        self._report_step_error(task, msg, traceback=False)
         return True
+
+    def _task_succeeded(self, sushy_task):
+        """Whether a terminal Redfish task finished successfully."""
+        return (sushy_task.task_state == sushy.TASK_STATE_COMPLETED
+                and sushy_task.task_status in [sushy.HEALTH_OK,
+                                               sushy.HEALTH_WARNING])
+
+    def _task_messages(self, sushy_task):
+        """Collect the messages of a Redfish task.
+
+        :param sushy_task: the sushy task object
+        :returns: a list of message strings
+        """
+        # Only parse the messages if the BMC did not return parsed
+        # messages
+        messages = []
+        if sushy_task.messages and not sushy_task.messages[0].message:
+            sushy_task.parse_messages()
+
+        if sushy_task.messages is not None:
+            for m in sushy_task.messages:
+                msg = m.message
+                if not msg or msg.lower() in ['unknown', 'unknown error']:
+                    msg = m.message_id
+                if msg:
+                    messages.append(msg)
+        return messages
+
+    def _fail(self, task, error_msg):
+        """Fail the step and discard the remaining firmware updates.
+
+        :param task: a TaskManager instance
+        :param error_msg: the error message
+        """
+        LOG.error(error_msg)
+        self._report_step_error(task, error_msg, traceback=False)
+        self._clear_updates(task.node)
+
+    def _save_updates(self, node, settings):
+        """Persist the firmware updates of a node.
+
+        :param node: the Ironic node object.
+        :param settings: firmware update settings.
+        """
+        node.set_driver_internal_info('redfish_fw_updates', settings)
+        node.save()
+
+    def _observe_boot(self, node):
+        """Read the markers that show whether the node's host has reset.
+
+        :param node: the Ironic node object.
+        :returns: an observation from
+            :func:`redfish_utils.get_boot_observation`, or None if the
+            System cannot be read.
+        """
+        try:
+            system = redfish_utils.get_system(node)
+            return redfish_utils.get_boot_observation(system)
+        except (exception.RedfishError, sushy.exceptions.SushyError) as e:
+            LOG.warning('Could not read the boot state of node %(node)s '
+                        'before rebooting it to apply firmware: %(error)s',
+                        {'node': node.uuid, 'error': e})
+            return None
+
+    def _reboot_to_apply(self, task, settings):
+        """Reboot the node to apply a firmware update, then verify it.
+
+        Every reboot that applies firmware goes through here, so that the
+        update is verified before the next one starts or the step resumes;
+        see :meth:`_poll_verify`. ``VERIFY`` is recorded before the reboot
+        is requested, so that a conductor restart in between never requests
+        it a second time. It holds when the reboot was requested, and the
+        boot markers read before it. On Dell, the Lifecycle Controller job
+        of the update joins those the reboot must wait for; see
+        ``FIRMWARE_LC_JIDS``.
+
+        It upgrades the lock to exclusive, since it updates the node and
+        reboots it. Callers should already hold an exclusive lock, so that
+        ``settings`` is not read from a node that is reloaded here.
+
+        :param task: a TaskManager instance
+        :param settings: firmware update settings; the first entry is the
+            update applied by this reboot.
+        """
+        task.upgrade_lock()
+        node = task.node
+        fw_upd = settings[0]
+        self._record_lc_job(node, fw_upd)
+        fw_upd[VERIFY] = {
+            VERIFY_REBOOT_TIME: timeutils.utcnow().isoformat(),
+            VERIFY_BEFORE: self._observe_boot(node),
+            VERIFY_NEW_BOOT: False,
+            VERIFY_BOOT_PASSED: False,
+        }
+        # The reboot carries out the request.
+        node.del_driver_internal_info(FIRMWARE_REBOOT_REQUESTED)
+        self._save_updates(node, settings)
+
+        try:
+            manager_utils.node_power_action(task, states.REBOOT,
+                                            fw_upd.get('power_timeout'))
+        except exception.IronicException as e:
+            self._fail(task, _(
+                'Failed to reboot node %(node)s to apply %(component)s '
+                'firmware: %(error)s. Inspect the node and its BMC before '
+                'retrying.') % {'node': node.uuid,
+                                'component': fw_upd['component'],
+                                'error': e})
+            return
+
+        # The boot wait runs from the reboot itself.
+        fw_upd[VERIFY][VERIFY_REBOOT_TIME] = timeutils.utcnow().isoformat()
+        self._save_updates(node, settings)
+
+    def _poll_verify(self, task, settings, fw_upd):
+        """Poll a firmware update the node was rebooted to apply.
+
+        A finished Redfish task does not prove that the firmware has been
+        applied: firmware staged for the reboot is flashed during POST, and
+        a node powered off or a step resumed then can interrupt it. So the
+        update is only verified once its task has finished and every check
+        the platform offers has passed:
+
+        * Dell: the Lifecycle Controller jobs applying it have finished.
+        * BootProgress shows the node booted past POST since the reboot,
+          to OSRunning while servicing. If that is not seen within
+          ``[redfish]firmware_update_post_reboot_wait``, the update continues
+          with a warning, since not every BMC shows it. A node that
+          reports no BootProgress waits that long.
+
+        A task or Lifecycle Controller job still in progress is only
+        bounded by ``[redfish]firmware_update_overall_timeout``.
+
+        :param task: a TaskManager instance
+        :param settings: firmware update settings
+        :param fw_upd: the firmware update being applied, ``settings[0]``
+        :returns: True if the update has been verified, False if it is still
+            awaited or has failed the step.
+        """
+        node = task.node
+        verify = fw_upd[VERIFY]
+        try:
+            waiting = self._verify_applied(task, fw_upd, verify)
+        except exception.IronicException as e:
+            self._fail(task, str(e))
+            return False
+        if waiting is not None:
+            LOG.debug('Firmware update of %(component)s on node %(node)s is '
+                      'not verified yet: %(reason)s.',
+                      {'component': fw_upd['component'], 'node': node.uuid,
+                       'reason': waiting})
+            self._save_updates(node, settings)
+            return False
+
+        LOG.info('%(component)s firmware update applied on node %(node)s.',
+                 {'component': fw_upd['component'], 'node': node.uuid})
+        self._save_updates(node, settings)
+        return True
+
+    def _since_reboot(self, verify):
+        """Seconds since the reboot applying the update."""
+        return (timeutils.utcnow(True) - timeutils.parse_isotime(
+            verify[VERIFY_REBOOT_TIME])).total_seconds()
+
+    def _read_task(self, node, fw_upd):
+        """Read the Redfish task of a firmware update.
+
+        :param node: an Ironic node object
+        :param fw_upd: the firmware update whose task to read
+        :returns: the sushy task, or None if it cannot be read now and
+            should be read again on the next poll.
+        :raises: RedfishResourceNotFound if the BMC no longer has the task.
+        """
+        try:
+            task_monitor = redfish_utils.get_task_monitor(
+                node, fw_upd['task_monitor'])
+        except exception.RedfishResourceNotFound:
+            raise
+        except exception.RedfishError as e:
+            LOG.warning('Unable to communicate with task monitor service '
+                        'on node %(node)s. Will try again on the next poll. '
+                        'Error: %(error)s',
+                        {'node': node.uuid, 'error': e})
+            return None
+
+        try:
+            # The last response does not necessarily contain a Task,
+            # so get it
+            return task_monitor.get_task()
+        except sushy.exceptions.ResourceNotFoundError as e:
+            raise exception.RedfishResourceNotFound(error=e)
+        except Exception as e:
+            LOG.warning('Unable to get task for node %(node)s: %(error)s. '
+                        'Will retry on next poll.',
+                        {'node': node.uuid, 'error': e})
+            return None
+
+    def _verify_applied(self, task, fw_upd, verify):
+        """Check whether a rebooted update has been applied.
+
+        Updates ``verify`` with what this poll has seen.
+
+        :param task: a TaskManager instance
+        :param fw_upd: the firmware update being applied
+        :param verify: its ``VERIFY`` state
+        :returns: None if the update has been applied, otherwise what is
+            still awaited.
+        :raises: IronicException if the update has failed.
+        """
+        node = task.node
+        # Read once per poll, so that the reset check and the boot check
+        # see the same BootProgress.
+        try:
+            system = redfish_utils.get_system(node)
+        except (exception.RedfishError, sushy.exceptions.SushyError) as e:
+            LOG.warning('Unable to read the boot state of node %(node)s: '
+                        '%(error)s. Checking the update task now, and the '
+                        'boot state again on the next poll.',
+                        {'node': node.uuid, 'error': e})
+            system = None
+        if system is not None:
+            # On every poll, even while the update task is still running:
+            # the reset only shows in BootProgress early in POST, and the
+            # task may finish long after it.
+            self._detect_reset(node, system, verify)
+
+        # 1. The update task has finished.
+        try:
+            sushy_task = self._read_task(node, fw_upd)
+        except exception.RedfishResourceNotFound:
+            LOG.warning('The %(component)s firmware update task is gone from '
+                        'node %(node)s after the reboot to apply it, so its '
+                        'outcome is unknown. Verifying the update with the '
+                        'remaining checks.',
+                        {'component': fw_upd['component'], 'node': node.uuid})
+        else:
+            if sushy_task is None:
+                return _('its task could not be read')
+            if sushy_task.task_state in _TASK_IN_PROGRESS:
+                return _('its task is still %s') % _name(
+                    sushy_task.task_state)
+            if not self._task_succeeded(sushy_task):
+                raise exception.IronicException(_(
+                    'Firmware update failed for node %(node)s, firmware '
+                    '%(firmware_image)s. Error: %(errors)s') % {
+                        'node': node.uuid,
+                        'firmware_image': fw_upd['url'],
+                        'errors': ',  '.join(
+                            self._task_messages(sushy_task))})
+
+        # 2. The node has booted past POST. Kept once passed, as
+        # BootProgress can change again afterwards; earlier versions did not
+        # record it.
+        waiting = None
+        if not verify.get(VERIFY_BOOT_PASSED):
+            if system is None:
+                waiting = _('its System could not be read')
+            else:
+                waiting = self._check_boot(node, system, verify)
+                verify[VERIFY_BOOT_PASSED] = waiting is None
+
+        # 3. Dell: the Lifecycle Controller jobs have finished. Checked on
+        # every poll, whether or not the boot check has passed yet, so that
+        # a failed job fails the update without waiting for the boot. Their
+        # list is removed once they have finished or cannot be checked.
+        jids = node.driver_internal_info.get(FIRMWARE_LC_JIDS)
+        if jids:
+            try:
+                status, detail = drac_fw.check_lc_jobs(task, jids)
+            except (exception.RedfishError,
+                    sushy.exceptions.SushyError) as e:
+                return _('its Lifecycle Controller jobs could not be '
+                         'read: %s') % e
+            if status == drac_fw.LCJobStatus.ERROR:
+                raise exception.IronicException(_(
+                    'Firmware update of %(component)s on node %(node)s '
+                    'failed: the Dell Lifecycle Controller did not apply '
+                    'the firmware: %(detail)s') % {
+                        'component': fw_upd['component'],
+                        'node': node.uuid, 'detail': detail})
+            if status == drac_fw.LCJobStatus.RUNNING:
+                return _('Lifecycle Controller jobs %s are still '
+                         'running') % detail
+            if status == drac_fw.LCJobStatus.DONE:
+                LOG.debug('Dell Lifecycle Controller jobs %(jids)s '
+                          'finished on node %(node)s.',
+                          {'jids': ', '.join(jids), 'node': node.uuid})
+            elif status == drac_fw.LCJobStatus.UNAVAILABLE:
+                # No Dell job collection to check them in, and
+                # check_lc_jobs() has warned: the other checks decide.
+                LOG.debug('Dell Lifecycle Controller jobs %(jids)s of node '
+                          '%(node)s cannot be checked. Verifying the update '
+                          'with the remaining checks.',
+                          {'jids': ', '.join(jids), 'node': node.uuid})
+            node.del_driver_internal_info(FIRMWARE_LC_JIDS)
+
+        return waiting
+
+    def _detect_reset(self, node, system, verify):
+        """Check whether the host has reset since the reboot.
+
+        :param node: an Ironic node object.
+        :param system: the sushy System read in this poll.
+        :param verify: the ``VERIFY`` state, updated in place once the
+            host is seen to have reset since the reboot was requested.
+        """
+        if verify[VERIFY_NEW_BOOT]:
+            return
+        try:
+            observation = redfish_utils.get_boot_observation(system)
+        except sushy.exceptions.SushyError as e:
+            LOG.warning('Unable to read the boot state of node %(node)s: '
+                        '%(error)s. Will check again on the next poll.',
+                        {'node': node.uuid, 'error': e})
+            return
+        if redfish_utils.boot_changed_since(verify[VERIFY_BEFORE],
+                                            observation):
+            LOG.debug('Node %(node)s has reset since it was rebooted to '
+                      'apply firmware: %(before)s, now %(now)s.',
+                      {'node': node.uuid, 'before': verify[VERIFY_BEFORE],
+                       'now': observation})
+            verify[VERIFY_NEW_BOOT] = True
+
+    def _check_boot(self, node, system, verify):
+        """Check that the node has booted past POST since the reboot.
+
+        A target state only counts once the node has been seen to reset
+        since the reboot, as until then BootProgress may still describe
+        the boot before it. If that is not seen within
+        ``[redfish]firmware_update_post_reboot_wait`` of the reboot, the gate
+        passes with a warning: not every BMC shows it. A node that
+        reports no BootProgress is held for that long.
+
+        :param node: an Ironic node object.
+        :param system: the sushy System read in this poll.
+        :param verify: the ``VERIFY`` state.
+        :returns: None if the boot gate has passed, otherwise what is
+            still awaited.
+        """
+        targets = redfish_utils.get_boot_progress_targets(node)
+        unsupported = False
+        try:
+            status, last_state = redfish_utils.check_boot_progress(
+                node, system, targets)
+        except sushy.exceptions.SushyError as e:
+            status = None
+            waiting = _('its BootProgress could not be read: %s') % e
+
+        if status == redfish_utils.BootProgressStatus.PASSED:
+            if verify[VERIFY_NEW_BOOT]:
+                LOG.debug('Node %(node)s reached BootProgress %(state)s '
+                          'after the reboot to apply firmware.',
+                          {'node': node.uuid, 'state': _name(last_state)})
+                return None
+            # Until the host is seen to reset, a target state may still
+            # describe the boot before the reboot.
+            waiting = _(
+                'BootProgress is %s, but the node has not been seen to '
+                'reset since the reboot') % _name(last_state)
+        elif status == redfish_utils.BootProgressStatus.WAITING:
+            waiting = _('BootProgress is %s') % _name(last_state)
+        elif status == redfish_utils.BootProgressStatus.UNAVAILABLE:
+            if (verify[VERIFY_BEFORE] or {}).get('state') is None:
+                # Nothing says when POST, and any firmware flashed during
+                # it, is over, so only the wait protects it.
+                unsupported = True
+                waiting = _('the node reports no BootProgress')
+            else:
+                # It was reported before the reboot, so this is a gap.
+                waiting = _('BootProgress is not reported')
+
+        wait = CONF.redfish.firmware_update_post_reboot_wait
+        if self._since_reboot(verify) < wait:
+            return waiting
+        if unsupported:
+            LOG.warning('Node %(node)s reports no BootProgress, so its boot '
+                        'after the reboot to apply firmware cannot be '
+                        'confirmed within %(wait)s seconds. Continuing the '
+                        'firmware update step without boot confirmation.',
+                        {'node': node.uuid, 'wait': wait})
+        else:
+            LOG.warning('Node %(node)s did not show that it booted past '
+                        'POST within %(wait)s seconds of the reboot to '
+                        'apply firmware: %(reason)s. Not every BMC shows '
+                        'this. Continuing the firmware update step without '
+                        'boot confirmation.',
+                        {'node': node.uuid, 'wait': wait,
+                         'reason': waiting})
+        return None
 
     def _handle_firmware_update_task(self, task, node, current_update,
                                      update_service, settings):
@@ -1485,21 +1976,8 @@ class RedfishFirmware(base.FirmwareInterface):
                       'for node %(node)s',
                       {'state': task_state, 'node': node.uuid})
 
-            # Only parse the messages if the BMC did not return parsed
-            # messages
-            messages = []
-            if sushy_task.messages and not sushy_task.messages[0].message:
-                sushy_task.parse_messages()
-
-            if sushy_task.messages is not None:
-                for m in sushy_task.messages:
-                    msg = m.message
-                    if not msg or msg.lower() in ['unknown', 'unknown error']:
-                        msg = m.message_id
-                    if msg:
-                        messages.append(msg)
-
-            self._handle_task_completion(task, sushy_task, messages,
+            self._handle_task_completion(task, sushy_task,
+                                         self._task_messages(sushy_task),
                                          update_service, settings,
                                          current_update)
             return
@@ -1604,6 +2082,15 @@ class RedfishFirmware(base.FirmwareInterface):
                            'node': node.uuid,
                            'seconds': elapsed_time.seconds})
 
+            return
+
+        # The node was rebooted to apply the update: do not continue until
+        # the update is verified. A verified update has either moved on, or
+        # waits for its 'wait', handled above: the wait only starts once the
+        # update is verified.
+        if VERIFY in current_update:
+            if self._poll_verify(task, settings, current_update):
+                self._continue_updates(task, update_service, settings)
             return
 
         # Handle firmware update task monitoring

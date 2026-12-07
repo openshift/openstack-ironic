@@ -240,7 +240,7 @@ class RedfishUtilsTestCase(db_base.DbTestCase):
         redfish_utils._get_connection.side_effect =\
             sushy.exceptions.ResourceNotFoundError('GET', uri, mock.Mock())
 
-        self.assertRaises(exception.RedfishError,
+        self.assertRaises(exception.RedfishResourceNotFound,
                           redfish_utils.get_task_monitor, self.node, uri)
 
     def test_get_update_service(self):
@@ -325,7 +325,7 @@ class RedfishUtilsTestCase(db_base.DbTestCase):
                                                    '/',
                                                    requests.Response())
 
-        self.assertRaises(exception.RedfishError,
+        self.assertRaises(exception.RedfishResourceNotFound,
                           redfish_utils.get_system_collection, self.node)
 
 
@@ -843,3 +843,247 @@ class RedfishUtilsSystemTestCase(db_base.DbTestCase):
         fake_conn.get_system.assert_has_calls(expected_get_system_calls)
         fake_system.assert_called_once_with('bar')
         self.assertEqual(fake_conn.get_system.call_count, 2)
+
+
+class GetBootProgressTargetsTestCase(db_base.DbTestCase):
+
+    def test_service_step(self):
+        node = mock.Mock(service_step={'step': 'x'}, clean_step=None,
+                         deploy_step=None)
+        self.assertEqual(
+            redfish_utils.BOOT_PROGRESS_SERVICE_TARGETS,
+            redfish_utils.get_boot_progress_targets(node))
+
+    def test_clean_step(self):
+        node = mock.Mock(service_step=None, clean_step={'step': 'x'},
+                         deploy_step=None)
+        self.assertEqual(
+            redfish_utils.BOOT_PROGRESS_CLEAN_TARGETS,
+            redfish_utils.get_boot_progress_targets(node))
+        self.assertNotIn(sushy.BootProgressStates.SETUP,
+                         redfish_utils.BOOT_PROGRESS_CLEAN_TARGETS)
+
+    def test_deploy_step(self):
+        node = mock.Mock(service_step=None, clean_step=None,
+                         deploy_step={'step': 'x'})
+        self.assertEqual(
+            redfish_utils.BOOT_PROGRESS_CLEAN_TARGETS,
+            redfish_utils.get_boot_progress_targets(node))
+
+    def test_no_step(self):
+        node = mock.Mock(service_step=None, clean_step=None,
+                         deploy_step=None)
+        self.assertRaises(exception.IronicException,
+                          redfish_utils.get_boot_progress_targets, node)
+
+    def test_service_targets_require_os_running(self):
+        self.assertEqual(
+            frozenset({sushy.BootProgressStates.OS_RUNNING}),
+            redfish_utils.BOOT_PROGRESS_SERVICE_TARGETS)
+
+    def test_post_complete_states(self):
+        self.assertEqual(
+            frozenset({sushy.BootProgressStates.HARDWARE_COMPLETE,
+                       sushy.BootProgressStates.OS_BOOT_STARTED,
+                       sushy.BootProgressStates.OS_RUNNING}),
+            redfish_utils.BOOT_PROGRESS_POST_COMPLETE)
+
+    def test_reset_states(self):
+        self.assertEqual(
+            frozenset({sushy.BootProgressStates.NONE,
+                       sushy.BootProgressStates.PRIMARY_PROCESSOR,
+                       sushy.BootProgressStates.BUS,
+                       sushy.BootProgressStates.MEMORY,
+                       sushy.BootProgressStates.SECONDARY_PROCESSOR,
+                       sushy.BootProgressStates.PCI_RESOURCE_CONFIG,
+                       sushy.BootProgressStates.SETUP}),
+            redfish_utils.BOOT_PROGRESS_RESET_STATES)
+        self.assertNotIn(sushy.BootProgressStates.OEM,
+                         redfish_utils.BOOT_PROGRESS_RESET_STATES)
+
+
+class CheckBootProgressTestCase(db_base.DbTestCase):
+
+    def setUp(self):
+        super(CheckBootProgressTestCase, self).setUp()
+        self.node = mock.Mock(uuid='9f0f6795-f74e-4b5a-850e-72f586a92435')
+        self.target_states = redfish_utils.BOOT_PROGRESS_SERVICE_TARGETS
+
+    def test_boot_progress_none(self):
+        system = mock.Mock(boot_progress=None)
+
+        status, last_state = redfish_utils.check_boot_progress(
+            self.node, system, self.target_states)
+
+        self.assertEqual(redfish_utils.BootProgressStatus.UNAVAILABLE, status)
+        self.assertIsNone(last_state)
+
+    def test_last_state_none(self):
+        system = mock.Mock()
+        system.boot_progress.last_state = None
+
+        status, last_state = redfish_utils.check_boot_progress(
+            self.node, system, self.target_states)
+
+        self.assertEqual(redfish_utils.BootProgressStatus.UNAVAILABLE, status)
+        self.assertIsNone(last_state)
+
+    def test_exception_reading_boot_progress(self):
+        system = mock.Mock()
+        type(system).boot_progress = mock.PropertyMock(
+            side_effect=sushy.exceptions.ConnectionError(
+                url='http://bmc', error='timeout'))
+
+        self.assertRaises(
+            sushy.exceptions.ConnectionError,
+            redfish_utils.check_boot_progress,
+            self.node, system, self.target_states)
+
+    def test_non_target_state(self):
+        system = mock.Mock()
+        system.boot_progress.last_state = sushy.BootProgressStates.SETUP
+
+        status, last_state = redfish_utils.check_boot_progress(
+            self.node, system, self.target_states)
+
+        self.assertEqual(redfish_utils.BootProgressStatus.WAITING, status)
+        self.assertEqual(sushy.BootProgressStates.SETUP, last_state)
+
+    def test_oem_state_during_post(self):
+        system = mock.Mock()
+        system.boot_progress.last_state = sushy.BootProgressStates.OEM
+
+        status, last_state = redfish_utils.check_boot_progress(
+            self.node, system, self.target_states)
+
+        self.assertEqual(redfish_utils.BootProgressStatus.WAITING, status)
+        self.assertEqual(sushy.BootProgressStates.OEM, last_state)
+
+    def test_target_state(self):
+        system = mock.Mock()
+        system.boot_progress.last_state = (
+            sushy.BootProgressStates.OS_RUNNING)
+
+        status, last_state = redfish_utils.check_boot_progress(
+            self.node, system, self.target_states)
+
+        self.assertEqual(redfish_utils.BootProgressStatus.PASSED, status)
+        self.assertEqual(sushy.BootProgressStates.OS_RUNNING, last_state)
+
+    def test_os_boot_started_not_a_service_target(self):
+        system = mock.Mock()
+        system.boot_progress.last_state = (
+            sushy.BootProgressStates.OS_BOOT_STARTED)
+
+        status, last_state = redfish_utils.check_boot_progress(
+            self.node, system, self.target_states)
+
+        self.assertEqual(redfish_utils.BootProgressStatus.WAITING, status)
+        self.assertEqual(
+            sushy.BootProgressStates.OS_BOOT_STARTED, last_state)
+
+    def test_os_boot_started_is_a_clean_target(self):
+        system = mock.Mock()
+        system.boot_progress.last_state = (
+            sushy.BootProgressStates.OS_BOOT_STARTED)
+
+        status, last_state = redfish_utils.check_boot_progress(
+            self.node, system, redfish_utils.BOOT_PROGRESS_CLEAN_TARGETS)
+
+        self.assertEqual(redfish_utils.BootProgressStatus.PASSED, status)
+        self.assertEqual(
+            sushy.BootProgressStates.OS_BOOT_STARTED, last_state)
+
+
+class GetBootObservationTestCase(db_base.DbTestCase):
+
+    def _system(self, boot_progress=True):
+        system = mock.Mock(spec=['boot_progress', 'json'])
+        if boot_progress:
+            system.boot_progress.last_state = (
+                sushy.BootProgressStates.OS_RUNNING)
+        else:
+            system.boot_progress = None
+        system.json = {'LastResetTime': '2026-10-01T11:55:00+00:00'}
+        return system
+
+    def test_state(self):
+        self.assertEqual(
+            {'state': 'OSRunning'},
+            redfish_utils.get_boot_observation(self._system()))
+
+    def test_no_boot_progress(self):
+        self.assertEqual(
+            {'state': None},
+            redfish_utils.get_boot_observation(
+                self._system(boot_progress=False)))
+
+    def test_boot_progress_without_state(self):
+        system = self._system()
+        system.boot_progress.last_state = None
+
+        observation = redfish_utils.get_boot_observation(system)
+
+        self.assertIsNone(observation['state'])
+
+
+class BootChangedSinceTestCase(db_base.DbTestCase):
+
+    BEFORE = {'state': 'OSRunning'}
+
+    def test_unchanged(self):
+        self.assertFalse(redfish_utils.boot_changed_since(
+            self.BEFORE, {'state': 'OSRunning'}))
+
+    def test_changed_to_reset_state(self):
+        for state in redfish_utils.BOOT_PROGRESS_RESET_STATES:
+            with self.subTest(state=state):
+                self.assertTrue(redfish_utils.boot_changed_since(
+                    self.BEFORE, {'state': state.value}))
+
+    def test_changed_to_oem_after_os_running(self):
+        # A boot that reached the OS cannot move on to OEM without a new
+        # boot; Dell iDRAC may report OEM for most of the boot.
+        self.assertTrue(redfish_utils.boot_changed_since(
+            self.BEFORE, {'state': 'OEM'}))
+
+    def test_changed_to_oem_after_unfinished_boot_is_not_reset_evidence(self):
+        # Dell iDRAC reports OEM after POST when no boot device is found,
+        # so a boot still in progress before the reboot may end in OEM.
+        for state in ('PCIResourceConfigStarted',
+                      'SystemHardwareInitializationComplete',
+                      'OSBootStarted'):
+            with self.subTest(state=state):
+                self.assertFalse(redfish_utils.boot_changed_since(
+                    {'state': state}, {'state': 'OEM'}))
+        self.assertFalse(redfish_utils.boot_changed_since(
+            {'state': 'OEM'}, {'state': 'OEM'}))
+
+    def test_changed_to_post_complete_is_not_reset_evidence(self):
+        before = {'state': 'OSBootStarted'}
+        for state in ('SystemHardwareInitializationComplete', 'OSRunning'):
+            with self.subTest(state=state):
+                self.assertFalse(redfish_utils.boot_changed_since(
+                    before, {'state': state}))
+
+    def test_same_reset_state_as_before_proves_nothing(self):
+        # A node powered off before the reboot already reported None.
+        self.assertFalse(redfish_utils.boot_changed_since(
+            {'state': 'None'}, {'state': 'None'}))
+        self.assertTrue(redfish_utils.boot_changed_since(
+            {'state': 'None'}, {'state': 'MemoryInitializationStarted'}))
+
+    def test_last_reset_time_is_ignored(self):
+        self.assertFalse(redfish_utils.boot_changed_since(
+            {'state': 'OSRunning', 'reset_time': '2026-10-01T11:55:00'},
+            {'state': 'OSRunning', 'reset_time': '2026-10-01T11:55:04'}))
+
+    def test_state_missing_from_one_reading_proves_nothing(self):
+        self.assertFalse(redfish_utils.boot_changed_since(
+            {'state': None}, {'state': 'SetupEntered'}))
+        self.assertFalse(redfish_utils.boot_changed_since(
+            self.BEFORE, {'state': None}))
+
+    def test_no_before(self):
+        self.assertFalse(redfish_utils.boot_changed_since(
+            None, {'state': 'SetupEntered'}))
