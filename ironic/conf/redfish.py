@@ -92,9 +92,11 @@ opts = [
                       'representation, meaning starting with ``0o``.')),
     cfg.IntOpt('firmware_update_status_interval',
                min=0,
-               default=60,
+               default=15,
                help=_('Number of seconds to wait between checking for '
-                      'completed firmware update tasks')),
+                      'completed firmware update tasks. After a reboot '
+                      'that applies firmware, this also bounds how soon '
+                      'BootProgress can show that the node has reset.')),
     cfg.IntOpt('firmware_update_fail_interval',
                min=0,
                default=60,
@@ -148,13 +150,28 @@ opts = [
                       'if BMC firmware has been successfully applied.')),
     cfg.IntOpt('firmware_update_nic_starting_wait',
                min=0,
-               default=30,
+               default=60,
                help=_('Time (in seconds) to wait for a NIC firmware update '
                       'task to progress beyond the STARTING state before '
                       'triggering a reboot. Some NICs need a reboot to '
                       'start applying firmware, while others can begin '
                       'immediately. This timeout helps determine which '
                       'behavior the hardware exhibits.')),
+    cfg.IntOpt('firmware_update_post_reboot_wait',
+               min=0,
+               default=600,
+               help=_('Maximum time (in seconds), after rebooting a node '
+                      'to apply firmware, to wait for BootProgress to show '
+                      'that the node has booted past POST since the '
+                      'reboot: OSRunning when servicing. Firmware may be '
+                      'flashed during POST, so it should exceed the '
+                      'longest POST expected, flashing included. If that '
+                      'is not seen in time, for example because the BMC '
+                      'does not show it, the step continues with a '
+                      'warning. A node whose BMC reports no BootProgress '
+                      'is held for this long. Dell Lifecycle Controller '
+                      'jobs still applying firmware keep the step waiting '
+                      'past it, up to ``firmware_update_overall_timeout``.')),
     cfg.IntOpt('firmware_update_overall_timeout',
                min=0,
                default=7200,

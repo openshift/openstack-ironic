@@ -15,6 +15,7 @@
 #    under the License.
 
 import collections
+import enum
 import hashlib
 import os
 from urllib import parse as urlparse
@@ -99,6 +100,62 @@ NIC = "nic"
 
 FIRMWARE_COMPONENTS = [BIOS, BMC]
 """Firmware Components available to update"""
+
+
+class BootProgressStatus(enum.Enum):
+    """Outcome of checking a node's BootProgress against target states."""
+
+    PASSED = 'passed'
+    """The node has booted far enough for the current step."""
+
+    WAITING = 'waiting'
+    """The node has not been seen to boot far enough yet."""
+
+    UNAVAILABLE = 'unavailable'
+    """The node does not report BootProgress."""
+
+
+# Servicing waits for OS_RUNNING, the last state, as the firmware
+# versions are read once the step resumes. Some BMCs report it once the
+# BIOS hands over to a boot option, whether or not an OS starts (Dell
+# iDRAC does at a PXE attempt), so it shows POST is over rather than an
+# OS is up. Whether a BMC reports it at all is platform-specific.
+BOOT_PROGRESS_SERVICE_TARGETS = frozenset({
+    sushy.BootProgressStates.OS_RUNNING,
+})
+
+# States reported once POST has finished. Reporting past this point is
+# platform-specific: some BMCs report the full ladder up to OS_RUNNING,
+# while others stop at HARDWARE_COMPLETE for the life of the boot. Some
+# report HARDWARE_COMPLETE briefly before POST is over (Dell iDRAC on a
+# warm reset), so it is a weaker signal than the later states.
+BOOT_PROGRESS_POST_COMPLETE = frozenset({
+    sushy.BootProgressStates.HARDWARE_COMPLETE,
+    sushy.BootProgressStates.OS_BOOT_STARTED,
+    sushy.BootProgressStates.OS_RUNNING,
+})
+
+# Cleaning and deployment need no OS to boot, so the end of POST is enough.
+BOOT_PROGRESS_CLEAN_TARGETS = BOOT_PROGRESS_POST_COMPLETE
+
+# States reported only while the host is down or early in POST. Reading
+# one after a reboot was requested shows the boot before the reboot has
+# ended. OEM is left out: its meaning is vendor-defined, and some BMCs
+# report it after POST too (Dell iDRAC when no boot device is found), so
+# it only counts after a boot that had reached the OS; see
+# boot_changed_since().
+BOOT_PROGRESS_RESET_STATES = frozenset({
+    sushy.BootProgressStates.NONE,
+    sushy.BootProgressStates.PRIMARY_PROCESSOR,
+    sushy.BootProgressStates.BUS,
+    sushy.BootProgressStates.MEMORY,
+    sushy.BootProgressStates.SECONDARY_PROCESSOR,
+    sushy.BootProgressStates.PCI_RESOURCE_CONFIG,
+    sushy.BootProgressStates.SETUP,
+})
+
+_RESET_STATE_VALUES = frozenset(
+    state.value for state in BOOT_PROGRESS_RESET_STATES)
 
 
 def get_component_type(component):
@@ -430,7 +487,8 @@ def get_system_collection(node):
 
     :param node: an Ironic node object
     :raises: RedfishConnectionError when it fails to connect to Redfish
-    :raises: RedfishError if the System is not registered in Redfish
+    :raises: RedfishResourceNotFound if the Systems collection is not
+        available in Redfish
     """
     driver_info = parse_driver_info(node)
     system_id = driver_info['system_id']
@@ -445,7 +503,7 @@ def get_system_collection(node):
                   ' for node %(node)s. Error %(error)s',
                   {'system': system_id or '<default>',
                    'node': node.uuid, 'error': e})
-        raise exception.RedfishError(error=e)
+        raise exception.RedfishResourceNotFound(error=e)
 
 
 def get_task_monitor(node, uri):
@@ -454,7 +512,9 @@ def get_task_monitor(node, uri):
     :param node: an Ironic node object
     :param uri: the URI of a TaskMonitor
     :raises: RedfishConnectionError when it fails to connect to Redfish
-    :raises: RedfishError when the TaskMonitor is not available in Redfish
+    :raises: RedfishResourceNotFound when the TaskMonitor is not available
+        in Redfish
+    :raises: RedfishError on other Redfish errors
     """
 
     try:
@@ -463,7 +523,7 @@ def get_task_monitor(node, uri):
         LOG.error('The Redfish TaskMonitor "%(uri)s" was not found for '
                   'node %(node)s. Error %(error)s',
                   {'uri': uri, 'node': node.uuid, 'error': e})
-        raise exception.RedfishError(error=e)
+        raise exception.RedfishResourceNotFound(error=e)
 
 
 def _get_connection(node, lambda_fun, *args):
@@ -646,3 +706,119 @@ def get_chassis(node, system):
                   'Error %(error)s',
                   {'system': system.identity, 'error': e})
         raise exception.RedfishError(error=e)
+
+
+def get_boot_progress_targets(node):
+    """Get the BootProgress target states for the node's current step.
+
+    :param node: an ironic node object.
+    :returns: a frozenset of ``sushy.BootProgressStates`` members that
+        satisfy the BootProgress gate for the step currently running on
+        the node.
+    :raises: IronicException if no clean, deploy or service step is
+        running on the node.
+    """
+    if node.service_step:
+        return BOOT_PROGRESS_SERVICE_TARGETS
+    if node.clean_step or node.deploy_step:
+        return BOOT_PROGRESS_CLEAN_TARGETS
+    raise exception.IronicException(
+        _('No clean, deploy or service step is running on node %s, so '
+          'there is no BootProgress target to check.') % node.uuid)
+
+
+def _get_last_boot_state(system):
+    """Get the BootProgress LastState of a system.
+
+    :param system: an already-fetched sushy System object.
+    :returns: a ``sushy.BootProgressStates`` member, or None if the system
+        does not report it.
+    """
+    boot_progress = system.boot_progress
+    return boot_progress.last_state if boot_progress is not None else None
+
+
+def get_boot_observation(system):
+    """Read the markers of a system that change when its host resets.
+
+    ``LastResetTime`` is not used: Dell iDRAC, the only BMC known to
+    report it on the System, recalculates it on every read, keeps the old
+    value for some time after a reset and then reports values that are
+    not valid date-times.
+
+    :param system: an already-fetched sushy System object. Callers are
+        responsible for fetching it; this function performs no I/O.
+    :returns: a dict that can be stored in ``driver_internal_info``, with
+        the key ``state`` (BootProgress ``LastState``) as a string, or
+        None where the BMC does not report it.
+    """
+    state = _get_last_boot_state(system)
+    return {'state': state.value if state is not None else None}
+
+
+def boot_changed_since(before, current):
+    """Check whether the host has reset since an earlier observation.
+
+    A reboot request does not reset BootProgress: until the host actually
+    resets, the BMC keeps reporting the state the previous boot reached.
+    The host has reset if ``LastState`` has changed to one of
+    :data:`BOOT_PROGRESS_RESET_STATES`, which are only reported while the
+    host is down or early in POST, or from ``OSRunning`` to ``OEM``: a
+    boot that has reached the OS cannot move on to ``OEM`` without a new
+    boot, and Dell iDRAC may report ``OEM`` for most of the boot after a
+    reboot. Any other change proves nothing, as the boot in progress
+    before the reboot may simply have moved on, nor does a state missing
+    from either observation.
+
+    :param before: an observation from :func:`get_boot_observation` taken
+        before the reboot was requested, or None if it could not be read.
+    :param current: an observation taken since.
+    :returns: True if the host has reset since ``before``, False if
+        nothing shows that it has.
+    """
+    if not before:
+        return False
+    before_state = before.get('state')
+    current_state = current.get('state')
+    if before_state is None or current_state == before_state:
+        # Nothing to compare with, or nothing has changed.
+        return False
+
+    if current_state in _RESET_STATE_VALUES:
+        # Only reported while the host is down or early in POST.
+        return True
+
+    # A boot that had reached the OS cannot move on to OEM without a new
+    # boot. After any other state, OEM may be how that boot ended.
+    return (before_state == sushy.BootProgressStates.OS_RUNNING.value
+            and current_state == sushy.BootProgressStates.OEM.value)
+
+
+def check_boot_progress(node, system, target_states):
+    """Check a node's Redfish BootProgress against the target states.
+
+    A target state read after a reboot request may still describe the
+    previous boot; callers decide whether to trust it, see
+    :func:`boot_changed_since`.
+
+    :param node: an ironic node object, used for logging only.
+    :param system: an already-fetched sushy System object. Callers are
+        responsible for fetching it; this function performs no I/O.
+    :param target_states: an iterable of ``sushy.BootProgressStates``
+        members that satisfy the gate.
+    :returns: a tuple of (status, last_state) where status is a
+        BootProgressStatus, and last_state is the
+        ``sushy.BootProgressStates`` value observed, or None.
+    :raises: sushy.exceptions.SushyError when the BootProgress resource
+        cannot be read; callers should retry on the next poll.
+    """
+    last_state = _get_last_boot_state(system)
+    if last_state is None:
+        return BootProgressStatus.UNAVAILABLE, None
+
+    if last_state not in target_states:
+        LOG.debug('Node %(node)s boot progress: %(state)s, not a target '
+                  'state.', {'node': node.uuid, 'state': last_state})
+        return BootProgressStatus.WAITING, last_state
+
+    return BootProgressStatus.PASSED, last_state
