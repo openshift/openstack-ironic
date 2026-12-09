@@ -31,6 +31,7 @@ from ironic.conductor import task_manager
 from ironic.conductor import utils as conductor_utils
 from ironic.db import api as dbapi
 from ironic.drivers.modules import fake
+from ironic import objects
 from ironic.tests.unit.conductor import mgr_utils
 from ironic.tests.unit.db import base as db_base
 from ironic.tests.unit.objects import utils as obj_utils
@@ -943,6 +944,56 @@ class DoNextDeployStepTestCase(mgr_utils.ServiceSetUpMixin,
         mock_execute.assert_called_once_with(mock.ANY, mock.ANY,
                                              self.deploy_steps[0])
 
+    @mock.patch.object(conductor_utils, 'LOG', autospec=True)
+    @mock.patch('ironic.drivers.modules.fake.FakeDeploy.execute_deploy_step',
+                autospec=True)
+    def test_do_next_deploy_step_execute_fail_log_hides_args(
+            self, mock_execute, mock_log):
+        step = dict(self.deploy_steps[0], args={'password': 'secret'})
+        node = obj_utils.create_test_node(
+            self.context, driver='fake-hardware',
+            driver_internal_info={'deploy_step_index': None,
+                                  'deploy_steps': [step]},
+            provision_state=states.DEPLOYING,
+            target_provision_state=states.ACTIVE,
+            last_error=None,
+            deploy_step={})
+        mock_execute.side_effect = Exception('boom')
+
+        task = task_manager.TaskManager(self.context, node.uuid)
+        deployments.do_next_deploy_step(task, 0)
+
+        self.assertTrue(mock_log.error.called)
+        for call in mock_log.method_calls:
+            self.assertNotIn('secret', str(call))
+
+    @mock.patch.object(deployments, 'LOG', autospec=True)
+    @mock.patch('ironic.drivers.modules.fake.FakeDeploy.execute_deploy_step',
+                autospec=True)
+    def test_do_next_deploy_step_no_agent_url_log_hides_args(
+            self, mock_execute, mock_log):
+        step = dict(self.deploy_steps[0], args={'password': 'secret'})
+        node = obj_utils.create_test_node(
+            self.context, driver='fake-hardware',
+            driver_internal_info={'deploy_step_index': None,
+                                  'deploy_steps': [step]},
+            provision_state=states.DEPLOYING,
+            target_provision_state=states.ACTIVE,
+            last_error=None,
+            deploy_step={})
+        mock_execute.side_effect = exception.AgentConnectionFailed(
+            reason='failed')
+
+        with task_manager.acquire(
+                self.context, node.uuid, shared=False) as task:
+            deployments.do_next_deploy_step(task, 0)
+
+        node.refresh()
+        self.assertEqual(states.DEPLOYWAIT, node.provision_state)
+        self.assertTrue(mock_log.info.called)
+        for call in mock_log.method_calls:
+            self.assertNotIn('secret', str(call))
+
     def test_do_next_deploy_step_execute_ironic_exception(self):
         self._do_next_deploy_step_execute_fail(
             exception.IronicException('foo'), False, False)
@@ -1041,6 +1092,10 @@ class DoNextDeployStepTestCase(mgr_utils.ServiceSetUpMixin,
         self.assertEqual(self.deploy_steps[0], node.deploy_step)
         self.assertEqual(0, node.driver_internal_info['deploy_step_index'])
         self.assertFalse(node.driver_internal_info['skip_current_deploy_step'])
+        self.assertIsNone(node.last_error)
+        history = objects.NodeHistory.list_by_node_id(self.context, node.id)
+        self.assertNotIn('deployment_end',
+                         [entry.event_type for entry in history])
         mock_execute.assert_called_once_with(
             mock.ANY, mock.ANY, self.deploy_steps[0])
 
@@ -1082,6 +1137,7 @@ class DoNextDeployStepTestCase(mgr_utils.ServiceSetUpMixin,
     def test_do_next_deploy_step_no_agent_url(self, mock_execute):
         # When a deploy step fails with AgentConnectionFailed and agent_url
         # was never recorded, go to DEPLOYWAIT to wait for a heartbeat.
+        self.config(fast_track=True, group='deploy')
         tgt_prov_state = states.ACTIVE
 
         node = obj_utils.create_test_node(
@@ -1098,6 +1154,7 @@ class DoNextDeployStepTestCase(mgr_utils.ServiceSetUpMixin,
         with task_manager.acquire(
                 self.context, node.uuid, shared=False) as task:
             deployments.do_next_deploy_step(task, 0)
+            self.assertTrue(conductor_utils.fast_track_able(task))
 
         node.refresh()
 
@@ -1107,6 +1164,10 @@ class DoNextDeployStepTestCase(mgr_utils.ServiceSetUpMixin,
         self.assertEqual(0, node.driver_internal_info['deploy_step_index'])
         self.assertFalse(
             node.driver_internal_info['skip_current_deploy_step'])
+        self.assertIsNone(node.last_error)
+        history = objects.NodeHistory.list_by_node_id(self.context, node.id)
+        self.assertNotIn('deployment_end',
+                         [entry.event_type for entry in history])
         mock_execute.assert_called_once_with(
             mock.ANY, mock.ANY, self.deploy_steps[0])
 
@@ -1141,6 +1202,9 @@ class DoNextDeployStepTestCase(mgr_utils.ServiceSetUpMixin,
         self.assertNotIn('deploy_step_index', node.driver_internal_info)
         self.assertNotIn('skip_current_deploy_step', node.driver_internal_info)
         self.assertIsNotNone(node.last_error)
+        history = objects.NodeHistory.list_by_node_id(self.context, node.id)
+        self.assertIn('deployment_end',
+                      [entry.event_type for entry in history])
         mock_execute.assert_called_once_with(
             mock.ANY, mock.ANY, self.deploy_steps[0])
 

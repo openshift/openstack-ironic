@@ -397,12 +397,6 @@ def do_next_deploy_step(task, step_index):
             task.process_event('wait')
             return
         except exception.IronicException as e:
-            utils.log_step_flow_history(
-                node=node, flow=utils.StepFlow.DEPLOYMENT,
-                steps=node.driver_internal_info.get("deploy_steps", []),
-                status="end", aborted_step=step.get("step"),
-            )
-
             if isinstance(e, exception.AgentConnectionFailed):
                 if task.node.driver_internal_info.get(
                         async_steps.DEPLOYMENT_REBOOT):
@@ -420,18 +414,29 @@ def do_next_deploy_step(task, step_index):
                              '%(node)s (fast-track from inspection), '
                              'waiting for the next heartbeat to run '
                              'deploy step %(step)s.',
-                             {'node': node.uuid, 'step': step})
+                             {'node': node.uuid,
+                              'step': utils.sanitize_steps(step)})
                     node.set_driver_internal_info(
                         async_steps.SKIP_CURRENT_DEPLOY_STEP, False)
                     task.process_event('wait')
                     return
 
+            # Recoverable waits above must not record an aborted deployment:
+            # doing so sets last_error and disables fast-track on the retry.
+            utils.log_step_flow_history(
+                node=node, flow=utils.StepFlow.DEPLOYMENT,
+                steps=node.driver_internal_info.get("deploy_steps", []),
+                status="end", aborted_step=step.get("step"),
+            )
+
             # Avoid double handling of failures. For example, set_failed_state
             # from deploy_utils already calls deploying_error_handler.
             if task.node.provision_state != states.DEPLOYFAIL:
                 log_msg = ('Node %(node)s failed deploy step %(step)s: '
-                           '%(err)s' % {'node': node.uuid,
-                                        'step': node.deploy_step, 'err': e})
+                           '%(err)s' % {
+                               'node': node.uuid,
+                               'step': utils.sanitize_steps(node.deploy_step),
+                               'err': e})
                 utils.deploying_error_handler(
                     task, log_msg,
                     _("Deploy step %(step)s failed: %(err)s.")
@@ -446,7 +451,9 @@ def do_next_deploy_step(task, step_index):
 
             log_msg = ('Node %(node)s failed deploy step %(step)s with '
                        'unexpected error: %(err)s' %
-                       {'node': node.uuid, 'step': node.deploy_step, 'err': e})
+                       {'node': node.uuid,
+                        'step': utils.sanitize_steps(node.deploy_step),
+                        'err': e})
             utils.deploying_error_handler(
                 task, log_msg,
                 _("Deploy step %(step)s failed with %(exc)s: %(err)s.")

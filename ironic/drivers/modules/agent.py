@@ -338,7 +338,8 @@ class CustomAgentDeploy(agent_base.AgentBaseMixin,
             raise exception.InstanceDeployFailure(
                 _('Deploy step %(step)s has not been found. Available '
                   'out-of-band steps: %(oob)s. Agent is not running.') %
-                {'step': step, 'oob': oob_steps})
+                {'step': conductor_steps.step_id(step),
+                 'oob': [conductor_steps.step_id(s) for s in oob_steps]})
         else:
             return agent_base.execute_step(task, step, 'deploy')
 
@@ -1021,7 +1022,7 @@ class BootcAgentDeploy(CustomAgentDeploy):
         """
         node = task.node
         image_source = node.instance_info.get('image_source')
-        if image_source and not image_source.startswith('oci://'):
+        if not image_source or not image_source.startswith('oci://'):
             return False
 
         # Detect if the container image is actually a bootc image, which

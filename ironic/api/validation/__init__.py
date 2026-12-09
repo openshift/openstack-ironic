@@ -37,6 +37,7 @@ R = TypeVar('R')
 def api_version(
     min_version: int | None,
     max_version: int | None = None,
+    /,
     message: str | None = None,
     exception_class: type[webob_exc.WSGIHTTPException] = (
         webob_exc.HTTPNotFound
@@ -201,6 +202,7 @@ def request_parameter_schema(
     schema: dict[str, Any],
     min_version: int | None = None,
     max_version: int | None = None,
+    /,
 ) -> Callable[[Callable[P, R]], Callable[P, R]]:
     """Decorator for registering a request parameter schema on API methods.
 
@@ -225,8 +227,10 @@ def request_parameter_schema(
                 # request body parameter
                 parameters = parameters[:-1]
 
+            # Leave missing arguments absent so the schema's required checks
+            # can report them, rather than raising IndexError here.
             parameters = {
-                p.name: args[i + 1] for i, p in enumerate(parameters)
+                p.name: value for p, value in zip(parameters, args[1:])
                 if p.name != '_' and p.default is p.empty
             }
             _schema_validator(
@@ -262,6 +266,7 @@ def request_query_schema(
     schema: dict[str, Any],
     min_version: int | None = None,
     max_version: int | None = None,
+    /,
 ) -> Callable[[Callable[P, R]], Callable[P, R]]:
     """Decorator for registering a request query string schema on API methods.
 
@@ -278,9 +283,17 @@ def request_query_schema(
     def add_validator(func: Callable[P, R]) -> Callable[P, R]:
         @functools.wraps(func)
         def wrapper(*args: P.args, **kwargs: P.kwargs) -> R:
+            query = kwargs.copy()
+            # method.body injects the body into kwargs, but it is not a query
+            # parameter. Unwrap to find metadata even when method.body was
+            # applied after this decorator.
+            body_arg = getattr(inspect.unwrap(func), 'body_argument', None)
+            if body_arg is not None:
+                query.pop(body_arg, None)
+
             _schema_validator(
                 schema,
-                kwargs,
+                query,
                 min_version,
                 max_version,
                 is_body=True,
@@ -311,6 +324,7 @@ def request_body_schema(
     schema: dict[str, Any],
     min_version: int | None = None,
     max_version: int | None = None,
+    /,
 ) -> Callable[[Callable[P, R]], Callable[P, R]]:
     """Decorator for registering a request body schema on API methods.
 
@@ -372,6 +386,7 @@ def response_body_schema(
     schema: dict[str, Any],
     min_version: int | None = None,
     max_version: int | None = None,
+    /,
 ) -> Callable[[Callable[P, R]], Callable[P, R]]:
     """Decorator for registering a response body schema on API methods.
 
