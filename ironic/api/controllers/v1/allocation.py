@@ -24,6 +24,7 @@ from ironic.api.controllers.v1 import notification_utils as notify
 from ironic.api.controllers.v1 import utils as api_utils
 from ironic.api.controllers.v1 import versions
 from ironic.api import method
+from ironic.api.schemas import common
 from ironic.api.schemas.v1 import allocation as schema
 from ironic.api import validation
 from ironic.common import args
@@ -239,7 +240,7 @@ class AllocationsController(pecan.rest.RestController):
     @METRICS.timer('AllocationsController.get_all')
     @method.expose()
     @validation.api_version(
-        min_version=versions.MINOR_52_ALLOCATION,
+        versions.MINOR_52_ALLOCATION,
         message=_('The API version does not allow allocations'),
     )
     # TODO(stephenfin): We are currently using this for side-effects to e.g.
@@ -292,7 +293,7 @@ class AllocationsController(pecan.rest.RestController):
     @METRICS.timer('AllocationsController.get_one')
     @method.expose()
     @validation.api_version(
-        min_version=versions.MINOR_52_ALLOCATION,
+        versions.MINOR_52_ALLOCATION,
         message=_('The API version does not allow allocations'),
     )
     # TODO(stephenfin): We are currently using this for side-effects to e.g.
@@ -354,10 +355,11 @@ class AllocationsController(pecan.rest.RestController):
     @method.expose(status_code=http_client.CREATED)
     @method.body('allocation')
     @validation.api_version(
-        min_version=versions.MINOR_52_ALLOCATION,
+        versions.MINOR_52_ALLOCATION,
         message=_('The API version does not allow allocations'),
         exception_class=webob_exc.HTTPMethodNotAllowed,
     )
+    @validation.request_query_schema(common.empty_query)
     @validation.request_body_schema(schema.create_request_body, None, 57)
     @validation.request_body_schema(schema.create_request_body_v58, 58)
     @validation.response_body_schema(schema.create_response_body, None, 59)
@@ -498,11 +500,12 @@ class AllocationsController(pecan.rest.RestController):
     @method.expose()
     @method.body('patch')
     @validation.api_version(
-        min_version=versions.MINOR_57_ALLOCATION_UPDATE,
+        versions.MINOR_57_ALLOCATION_UPDATE,
         message=_('The API version does not allow updating allocations'),
         exception_class=webob_exc.HTTPMethodNotAllowed,
     )
     @validation.request_parameter_schema(schema.update_request_parameter)
+    @validation.request_query_schema(common.empty_query)
     @validation.request_body_schema(schema.update_request_body, None, 59)
     @validation.request_body_schema(schema.update_request_body_v60, 60)
     @validation.response_body_schema(schema.update_response_body, None, 59)
@@ -546,11 +549,12 @@ class AllocationsController(pecan.rest.RestController):
     @METRICS.timer('AllocationsController.delete')
     @method.expose(status_code=http_client.NO_CONTENT)
     @validation.api_version(
-        min_version=versions.MINOR_52_ALLOCATION,
+        versions.MINOR_52_ALLOCATION,
         message=_('The API version does not allow allocations'),
         exception_class=webob_exc.HTTPMethodNotAllowed,
     )
     @validation.request_parameter_schema(schema.delete_request_parameter)
+    @validation.request_query_schema(common.empty_query)
     def delete(self, allocation_ident):
         """Delete an allocation.
 
@@ -583,13 +587,6 @@ class NodeAllocationController(pecan.rest.RestController):
 
     invalid_sort_key_list = ['extra', 'candidate_nodes', 'traits']
 
-    @pecan.expose()
-    def _route(self, args, request=None):
-        if not api_utils.allow_allocations():
-            raise webob_exc.HTTPNotFound(_(
-                "The API version does not allow allocations"))
-        return super(NodeAllocationController, self)._route(args, request)
-
     def __init__(self, node_ident):
         super(NodeAllocationController, self).__init__()
         self.parent_node_ident = node_ident
@@ -597,6 +594,10 @@ class NodeAllocationController(pecan.rest.RestController):
 
     @METRICS.timer('NodeAllocationController.get_all')
     @method.expose()
+    @validation.api_version(
+        versions.MINOR_52_ALLOCATION,
+        message=_('The API version does not allow allocations'),
+    )
     @args.validate(fields=args.string_list)
     def get_all(self, fields=None):
         """Get all allocations.
@@ -620,6 +621,10 @@ class NodeAllocationController(pecan.rest.RestController):
 
     @METRICS.timer('NodeAllocationController.delete')
     @method.expose(status_code=http_client.NO_CONTENT)
+    @validation.api_version(
+        versions.MINOR_52_ALLOCATION,
+        message=_('The API version does not allow allocations'),
+    )
     def delete(self):
         """Delete an allocation."""
         context = api.request.context

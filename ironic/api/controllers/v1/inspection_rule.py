@@ -25,6 +25,7 @@ from ironic.api.controllers.v1 import notification_utils as notify
 from ironic.api.controllers.v1 import utils as api_utils
 from ironic.api.controllers.v1 import versions
 from ironic.api import method
+from ironic.api.schemas import common
 from ironic.api.schemas.v1 import inspection_rule as schema
 from ironic.api import validation
 from ironic.common import args
@@ -130,7 +131,7 @@ class InspectionRuleController(rest.RestController):
     @METRICS.timer('InspectionRuleController.get_all')
     @method.expose()
     @validation.api_version(
-        min_version=versions.MINOR_96_INSPECTION_RULES,
+        versions.MINOR_96_INSPECTION_RULES,
         message=_('The API version does not allow inspection rules'),
     )
     # TODO(stephenfin): We are currently using this for side-effects to e.g.
@@ -195,7 +196,7 @@ class InspectionRuleController(rest.RestController):
     @METRICS.timer('InspectionRuleController.get_one')
     @method.expose()
     @validation.api_version(
-        min_version=versions.MINOR_96_INSPECTION_RULES,
+        versions.MINOR_96_INSPECTION_RULES,
         message=_('The API version does not allow inspection rules'),
     )
     # TODO(stephenfin): We are currently using this for side-effects to e.g.
@@ -222,10 +223,11 @@ class InspectionRuleController(rest.RestController):
     @method.expose(status_code=http_client.CREATED)
     @method.body('inspection_rule')
     @validation.api_version(
-        min_version=versions.MINOR_96_INSPECTION_RULES,
+        versions.MINOR_96_INSPECTION_RULES,
         message=_('The API version does not allow inspection rules'),
         exception_class=webob_exc.HTTPMethodNotAllowed,
     )
+    @validation.request_query_schema(common.empty_query)
     @validation.request_body_schema(schema.create_request_body)
     def post(self, inspection_rule):
         """Create a new inspection rule.
@@ -254,7 +256,7 @@ class InspectionRuleController(rest.RestController):
     @method.expose()
     @method.body('patch')
     @validation.api_version(
-        min_version=versions.MINOR_96_INSPECTION_RULES,
+        versions.MINOR_96_INSPECTION_RULES,
         message=_('The API version does not allow inspection rules'),
         exception_class=webob_exc.HTTPMethodNotAllowed,
     )
@@ -312,11 +314,12 @@ class InspectionRuleController(rest.RestController):
     @METRICS.timer('InspectionRuleController.delete')
     @method.expose(status_code=http_client.NO_CONTENT)
     @validation.api_version(
-        min_version=versions.MINOR_96_INSPECTION_RULES,
+        versions.MINOR_96_INSPECTION_RULES,
         message=_('The API version does not allow inspection rules'),
         exception_class=webob_exc.HTTPMethodNotAllowed,
     )
     @validation.request_parameter_schema(schema.delete_request_parameter)
+    @validation.request_query_schema(common.empty_query)
     def delete(self, inspection_rule_uuid):
         """Delete an inspection rule.
 
