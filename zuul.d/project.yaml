@@ -23,8 +23,7 @@
         - ironic-tox-inspection-rules
         - ironic-tox-unit-mysql-migrations
         - ironic-tox-unit-with-driver-libs
-        - ironic-cross-sushy:
-            voting: false
+        - ironic-cross-sushy
         - ironic-tempest-functional-python3
         - ironic-standalone-redfish:
             voting: false
@@ -68,7 +67,11 @@
         ###############################################################
         # CI Jobs Below this line may be *removed* on Stable Branches #
         ###############################################################
-        - ironic-standalone-anaconda
+        # NOTE(cardoe): Non-voting due to the CentOS mirror serving
+        # inconsistent data: the treeinfo and stage2 image do not match
+        # the kernel being booted, so the anaconda install fails.
+        - ironic-standalone-anaconda:
+            voting: false
         # NOTE(TheJulia): At present, metal3 doesn't leverage
         # stable branches, and as far as we are aware this job
         # can be removed once this branch is made stable.
@@ -98,6 +101,7 @@
         - ironic-tox-inspection-rules
         - ironic-tox-unit-mysql-migrations
         - ironic-tox-unit-with-driver-libs
+        - ironic-cross-sushy
         - ironic-tempest-functional-python3
         # NOTE(TheJulia) 20250725 - Disabling ironic-grenade due to
         # https://bugs.launchpad.net/ironic/+bug/2118780
@@ -120,7 +124,10 @@
         - openstacksdk-functional-devstack:
             files:
               - ^ironic/api/.*$
-        - ironic-standalone-anaconda
+        # NOTE(cardoe): Non-voting due to the CentOS mirror serving
+        # inconsistent data: the treeinfo and stage2 image do not match
+        # the kernel being booted, so the anaconda install fails.
+        # - ironic-standalone-anaconda
         # NOTE(rpittau): Currently broken because of an issue with parted
         # NOTE(TheJulia): At present, metal3 doesn't leverage
         # stable branches, and as far as we are aware these jobs
