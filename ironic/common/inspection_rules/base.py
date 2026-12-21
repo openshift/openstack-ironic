@@ -10,7 +10,9 @@
 #    License for the specific language governing permissions and limitations
 #    under the License.
 
+import _string  # type: ignore[import-not-found]
 import inspect
+import string
 
 from oslo_log import log
 from oslo_log import versionutils
@@ -24,6 +26,38 @@ import ironic.conf
 CONF = ironic.conf.CONF
 LOG = log.getLogger(__name__)
 SENSITIVE_FIELDS = ['password', 'auth_token', 'bmc_password']
+
+
+class _RuleFormatter(string.Formatter):
+    """Formats rule values, extending str.format for inspection rules.
+
+    Rejects any field that reads an attribute starting with an underscore,
+    such as ``{inventory._data}``, so that rules cannot bypass the masking
+    of inventory and plugin data. Item lookups and public attributes are
+    resolved as usual.
+
+    On top of the standard ``!s``, ``!r`` and ``!a`` conversions, ``!l``
+    converts a replacement field to lower case and ``!u`` to upper case,
+    e.g. ``{inventory[interfaces][0][mac_address]!u}``.
+    """
+
+    def get_field(self, field_name, args, kwargs):
+        _first, rest = _string.formatter_field_name_split(field_name)
+        if any(is_attr and name.startswith('_') for is_attr, name in rest):
+            raise AttributeError(
+                _("Private attributes are not allowed in inspection rule "
+                  "fields: %s") % field_name)
+        return super().get_field(field_name, args, kwargs)
+
+    def convert_field(self, value, conversion):
+        if conversion == 'l':
+            return str(value).lower()
+        if conversion == 'u':
+            return str(value).upper()
+        return super().convert_field(value, conversion)
+
+
+_FORMATTER = _RuleFormatter()
 
 
 class Base(object):
@@ -128,7 +162,7 @@ class Base(object):
         def safe_format(val, context, op=None):
             if isinstance(val, str):
                 try:
-                    return val.format(**context)
+                    return _FORMATTER.vformat(val, (), context)
                 except (AttributeError, KeyError, ValueError, IndexError,
                         TypeError) as e:
                     # Treat a field that cannot be looked up as empty for
